@@ -14,7 +14,25 @@ from .layers.pos_embed import RoPE2D, PositionGetter
 from .dinov2.hub.backbones import dinov2_vitl14, dinov2_vitl14_reg
 from ..utils.geometry import se3_inverse, get_pixel, homogenize_points
 from .layers.transformer_head import TransformerDecoder, ContextOnlyTransformerDecoder
+from ..utils.geometry_moge_torch import recover_focal_shift
 
+def get_intrinsic_normalized(local_points, masks=None):
+    points = local_points
+    original_height, original_width = points.shape[-3:-1]
+    aspect_ratio = original_width / original_height
+    # use recover_focal_shift function from MoGe
+    focal, shift = recover_focal_shift(points, masks)
+    fx, fy = focal / 2 * (1 + aspect_ratio ** 2) ** 0.5 / aspect_ratio, focal / 2 * (1 + aspect_ratio ** 2) ** 0.5
+    cx = torch.full_like(fx, 0.5)
+    cy = torch.full_like(fy, 0.5)
+    zeros, ones = torch.zeros_like(fx), torch.ones_like(fx)
+    intrinsic_normalized = torch.stack([
+        fx, zeros, cx, 
+        zeros, fy, cy, 
+        zeros, zeros, ones
+    ], dim=-1).unflatten(-1, (3, 3))
+
+    return intrinsic_normalized
 
 class Pi3X(nn.Module, PyTorchModelHubMixin):
     def __init__(
@@ -411,8 +429,15 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
             # convert local_points to metric
             local_points = local_points * metric.view(B, 1, 1, 1, 1)
 
+            intrinsic_normalized = get_intrinsic_normalized(local_points, masks=None)
+            camera_poses_inv = se3_inverse(camera_poses)
+            camera_relative_poses = camera_poses_inv[:, :, None, :, :] @ camera_poses[:, None, :, :, :]
+
+
         return dict(
             points=points,
+            intrinsic_normalized=intrinsic_normalized,
+            camera_relative_poses=camera_relative_poses,
             local_points=local_points,
             rays=rays,
             conf=conf,

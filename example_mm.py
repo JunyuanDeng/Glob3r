@@ -21,7 +21,7 @@ if __name__ == '__main__':
                         help="Path to save the output .ply file.")
     parser.add_argument("--interval", type=int, default=-1,
                         help="Interval to sample image. Default: 1 for images dir, 10 for video")
-    parser.add_argument("--ckpt", type=str, default=None,
+    parser.add_argument("--ckpt", type=str, default="/mnt/bt/dengjunyuan/weight/pi3X/model.safetensors",
                         help="Path to the model checkpoint file. Default: None")
     parser.add_argument("--device", type=str, default='cuda',
                         help="Device to run inference on ('cuda' or 'cpu'). Default: 'cuda'")
