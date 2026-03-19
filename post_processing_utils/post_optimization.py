@@ -29,10 +29,12 @@ import kornia
 import open3d as o3d
 import gtsam
 from gtsam import symbol
+import os
 
 config = Config('colmap')
 EPSILON = 1e-10
-config.INLIER_THRESHOLD_OPTIONS['max_angle_error'] = 1.0
+config.INLIER_THRESHOLD_OPTIONS['max_angle_error'] = 5.0
+config.GLOBAL_POSITIONER_OPTIONS['max_num_iterations'] = 300
 
 @map_transform
 def reproject_simple_radial(points, ext, int, pp):
@@ -267,7 +269,7 @@ class PostOptimization:
                 curr_pos += 3
         
         for i in range(3):
-            self.sparse_matrix[curr_pos + i, self.root + i] = 1
+            self.sparse_matrix[curr_pos + i, 3 * self.root + i] = 1
         curr_pos += 3
 
         self.sparse_matrix = self.sparse_matrix.tocsc()
@@ -374,6 +376,7 @@ class PostOptimization:
         scale_per_center_image_dict,
         keyframes_connection_dict,
         loop_results,
+        save_path,
         ROTATION_ESTIMATOR_OPTIONS=config.ROTATION_ESTIMATOR_OPTIONS,
         L1_SOLVER_OPTIONS=config.L1_SOLVER_OPTIONS,
     ):
@@ -391,6 +394,7 @@ class PostOptimization:
             keyframes_connection_dict,
             loop_results,
         )
+        save_kitti_poses(self.w2c_pose, os.path.join(save_path, "poses_init.txt"))
         self.SetupLinearSystem(N, scale_per_center_image_dict)
         if ROTATION_ESTIMATOR_OPTIONS['max_num_l1_iterations'] > 0:
             if not self.SolveL1Regression(ROTATION_ESTIMATOR_OPTIONS, L1_SOLVER_OPTIONS):
@@ -577,6 +581,186 @@ class PostOptimization:
             self.lookup = torch.full((max_keyframe_idx,), -1, dtype=torch.long)  # 初始化为 -1（表示无效）
             for i, j in enumerate(selected_idx):
                 self.lookup[j] = i
+            self.selected_idx = selected_idx
+
+    def build_tracks_optimized(
+        self,
+        matching_dict,
+        scale_w, scale_h,
+        tracking_conf_thres, vis_thres, depth_conf_thres,
+        window_size,
+        intrinsic_normalized,
+        keyframe_res,
+        loop_results,
+        selected_idx,
+        imgs,
+        only_keyframe=False,
+    ):
+        intrinsic_normalized_inv = torch.inverse(intrinsic_normalized)
+        
+        # 预先移动图像到计算设备 (假设 self.point_clouds_global 在哪个设备，就在哪里计算)
+        device = self.point_clouds_global.device
+        imgs = imgs.to(device)
+        intrinsic_normalized_inv = intrinsic_normalized_inv.to(device)
+        self.rotation_estimated = self.rotation_estimated.to(device)
+        
+        # 用于收集所有 center_img 的结果，减少 cat 次数
+        all_points_3d = []
+        all_features_2d = []
+        all_camera_rays = []
+        all_camera_rays_local = []
+        all_points_indices = []
+        all_camera_indices = []
+        all_conf = []
+        all_rgbs = []
+        
+        global_point_offset = 0
+
+        for center_img, matching_info in matching_dict.items():
+            # --- 1. 准备索引和坐标 (保持原逻辑) ---
+            window_index = max(0, (center_img - window_size) // window_size)
+            window_start_index = window_size * window_index
+            
+            query_coords = self.scale_per_center_image_dict[center_img]['tracking'][center_img]
+            center_image_query_y = torch.clip(query_coords.round()[:, 1], min=0, max=self.h-1).long()
+            center_image_query_x = torch.clip(query_coords.round()[:, 0], min=0, max=self.w-1).long()
+            
+            # 获取基础匹配数据
+            coords = matching_info['warp'][0, :, center_image_query_y, center_image_query_x]
+            coords = (coords + 1) / 2 * torch.tensor([self.w - 1, self.h - 1], device=device)[None, None]
+            conf = matching_info['conf'][0, :, center_image_query_y, center_image_query_x]
+            depth_conf = torch.stack(list(self.scale_per_center_image_dict[center_img]['depth_conf'].values())).squeeze().to(device)
+            
+            window_end_index = window_start_index + conf.shape[0]
+            
+            if only_keyframe:
+                # 向量化 keyframe mask 逻辑
+                frame_indices = torch.arange(window_start_index, window_end_index, device=device)
+                is_keyframe = torch.isin(frame_indices, torch.tensor(selected_idx, device=device))
+                conf = is_keyframe[:, None] * conf
+
+            # --- 2. 处理 Loop Closure (Outside Window) ---
+            center_img_keyframe_index = selected_idx.index(center_img) if center_img in selected_idx else -1
+            
+            if keyframe_res != {} and center_img_keyframe_index in loop_results:
+                loop_corres_list = loop_results[center_img_keyframe_index]
+                loop_tensor = torch.tensor(loop_corres_list, device=device)
+                outside_mask = loop_tensor > (window_end_index / window_size)
+                
+                idx_in_loop = 0 # 假设原逻辑中 center_img 始终在 loop 第一个
+                
+                res = keyframe_res[center_img_keyframe_index]
+                outside_coords = res['finer_matching_AB']['warp_AB'][idx_in_loop, outside_mask][:, center_image_query_y, center_image_query_x]
+                outside_coords = (outside_coords + 1) / 2 * torch.tensor([self.w - 1, self.h - 1], device=device)[None, None]
+                outside_conf = res['finer_matching_AB']['confidence_AB'][idx_in_loop, outside_mask][:, center_image_query_y, center_image_query_x, 0].sigmoid()
+                outside_depth_conf = res['conf'].squeeze()[outside_mask]
+                outside_global_indices = torch.tensor(selected_idx, device=device)[loop_tensor[outside_mask]]
+            else:
+                outside_coords = torch.empty((0, coords.shape[1], 2), device=device)
+                outside_conf = torch.empty((0, coords.shape[1]), device=device)
+                outside_depth_conf = torch.empty((0,), device=device)
+                outside_global_indices = torch.empty((0,), dtype=torch.long, device=device)
+
+            # --- 3. 合并数据 ---
+            coords_all = torch.cat([coords, outside_coords], dim=0)
+            conf_all = torch.cat([conf, outside_conf], dim=0)
+            depth_conf_raw = torch.cat([depth_conf, outside_depth_conf], dim=0)
+            camera_index_all = torch.cat([torch.arange(window_start_index, window_end_index, device=device), outside_global_indices])
+
+            # 向量化获取 depth_conf
+            ys = coords_all[..., 1].clip(0, self.h - 1).long()
+            xs = coords_all[..., 0].clip(0, self.w - 1).long()
+            # 使用高级索引替代循环
+            depth_conf_all = torch.sigmoid(depth_conf_raw[torch.arange(coords_all.shape[0], device=device)[:, None], ys, xs])
+            
+            # 计算 Mask
+            tracking_mask = (conf_all > tracking_conf_thres) & (depth_conf_all > depth_conf_thres) & \
+                            (coords_all[..., 0] <= self.w-1) & (coords_all[..., 1] <= self.h-1)
+
+            # --- 4. 向量化处理 Points (核心加速点) ---
+            # 统计每个 query point 的有效观测数量
+            valid_counts = tracking_mask.sum(dim=0)
+            min_obs = 2 if only_keyframe else 3
+            point_mask = valid_counts >= min_obs
+            
+            if not point_mask.any():
+                continue
+
+            # 仅保留有效的 query points
+            tracking_mask = tracking_mask[:, point_mask]
+            coords_all = coords_all[:, point_mask]
+            conf_all = conf_all[:, point_mask]
+            
+            # 【关键修改】：转置 mask 后提取索引
+            # 原来是 f_idx, p_idx = torch.where(tracking_mask) -> Frame-major
+            # 现在是 p_idx, f_idx = torch.where(tracking_mask.T) -> Point-major
+            p_idx, f_idx = torch.where(tracking_mask.T) 
+            
+            # 此时：
+            # p_idx 是 [0, 0, 0, 1, 1, 1, 2, 2...] 这样的顺序
+            # f_idx 是对应这些点出现的帧索引
+            
+            # 获取对应的全局帧索引和坐标
+            curr_camera_indices = camera_index_all[f_idx]
+            curr_coords = coords_all[f_idx, p_idx] # 注意 coords_all 还是 [T, N, 2]，所以用 [f_idx, p_idx]
+            curr_coords_rnd = curr_coords.round().long()
+            
+            # 批量索引 3D 点和 RGB
+            pts_3d_obs = self.point_clouds_global[curr_camera_indices, curr_coords_rnd[:, 1], curr_coords_rnd[:, 0]]
+            rgbs_obs = imgs[curr_camera_indices, :, curr_coords_rnd[:, 1], curr_coords_rnd[:, 0]]
+
+            # 计算均值 (index_add_ 不受顺序影响，结果依然正确)
+            num_valid_tracks = point_mask.sum().item()
+            track_pts_sum = torch.zeros((num_valid_tracks, 3), device=device, dtype=torch.float64)
+            track_rgb_sum = torch.zeros((num_valid_tracks, 3), device=device)
+            track_counts = valid_counts[point_mask].to(torch.float64)
+
+            track_pts_sum.index_add_(0, p_idx, pts_3d_obs.to(torch.float64))
+            track_rgb_sum.index_add_(0, p_idx, rgbs_obs.to(torch.float))
+            
+            mean_pts_3d = track_pts_sum / track_counts[:, None]
+            mean_rgbs = track_rgb_sum / track_counts[:, None]
+
+            # --- 5. 计算 Camera Rays (保持向量化) ---
+            norm_coords = curr_coords / torch.tensor([self.w, self.h], device=device)
+            homo_coords = torch.cat([norm_coords, torch.ones((norm_coords.shape[0], 1), device=device)], dim=-1)
+            
+            K_inv_obs = intrinsic_normalized_inv[curr_camera_indices]
+            R_c2w_obs = self.rotation_estimated[curr_camera_indices].transpose(1, 2)
+            
+            rays_local = torch.bmm(K_inv_obs.float(), homo_coords.unsqueeze(-1)).squeeze(-1)
+            rays_local /= torch.norm(rays_local, dim=1, keepdim=True)
+            rays_world = torch.bmm(R_c2w_obs.float(), rays_local.unsqueeze(-1)).squeeze(-1)
+
+            # --- 6. 收集结果 ---
+            all_points_3d.append(mean_pts_3d)
+            all_features_2d.append(curr_coords)
+            all_camera_rays.append(rays_world)
+            all_camera_rays_local.append(rays_local)
+            # 此时 p_idx 已经是 0 0 0 1 1 1... 格式了
+            all_points_indices.append(p_idx + global_point_offset)
+            all_camera_indices.append(curr_camera_indices)
+            all_conf.append(conf_all[f_idx, p_idx]) # 注意索引顺序
+            all_rgbs.append(mean_rgbs)
+            
+            global_point_offset += num_valid_tracks
+
+        # --- 7. 合并最终张量 ---
+        if len(all_points_3d) > 0:
+            self.tracking_points_3d = torch.cat(all_points_3d).to(torch.float64)
+            self.features_2d = torch.cat(all_features_2d)
+            self.camera_rays = torch.cat(all_camera_rays).to(torch.float64)
+            self.camera_rays_local = torch.cat(all_camera_rays_local).to(torch.float64)
+            self.points_indices = torch.cat(all_points_indices)
+            self.camera_indices = torch.cat(all_camera_indices)
+            self.conf = torch.cat(all_conf)
+            self.rgbs = torch.cat(all_rgbs)
+        
+        # Keyframe Lookup Table 逻辑 (保持不变但移动到外部)
+        if only_keyframe:
+            max_keyframe_idx = max(selected_idx) + 1
+            self.lookup = torch.full((max_keyframe_idx,), -1, dtype=torch.long, device=device)
+            self.lookup[torch.tensor(selected_idx, device=device)] = torch.arange(len(selected_idx), device=device)
             self.selected_idx = selected_idx
 
     def global_positioning_optim(
@@ -820,7 +1004,8 @@ class PostOptimization:
             keyframe_res,
             loop_results_idx,
             selected_idx,
-            imgs
+            imgs,
+            save_path
         ):
         self.intrinsic_normalized = intrinsic_normalized
         self.h_origin = self.h  * scale_h
@@ -838,7 +1023,20 @@ class PostOptimization:
         #     tracking_conf_thres, vis_thres, depth_conf_thres,
         # )
 
-        self.build_tracks(
+        # self.build_tracks(
+        #     matching_dict,
+        #     scale_w, scale_h,
+        #     tracking_conf_thres, vis_thres, depth_conf_thres,
+        #     window_size,
+        #     intrinsic_normalized,
+        #     keyframe_res,
+        #     loop_results_idx,
+        #     selected_idx,
+        #     imgs,
+        #     only_keyframe=True,
+        # )
+        # self.global_positioning_optim(only_keyframe=True)
+        self.build_tracks_optimized(
             matching_dict,
             scale_w, scale_h,
             tracking_conf_thres, vis_thres, depth_conf_thres,
@@ -848,23 +1046,13 @@ class PostOptimization:
             loop_results_idx,
             selected_idx,
             imgs,
-            only_keyframe=True,
         )
-        self.global_positioning_optim(only_keyframe=True)
-        self.build_tracks(
-            matching_dict,
-            scale_w, scale_h,
-            tracking_conf_thres, vis_thres, depth_conf_thres,
-            window_size,
-            intrinsic_normalized,
-            keyframe_res,
-            loop_results_idx,
-            selected_idx,
-            imgs,
-        )
+        del self.point_clouds_global
+        torch.cuda.empty_cache() 
         self.global_positioning_optim()
         self.FilterTracksByAngle()
         self.NormalizeReconstruction()
+        save_kitti_poses(self.extrinsic_estimated, os.path.join(save_path, "poses_gp.txt"))
         pass
 
     def coarse_loop_optim(
@@ -922,9 +1110,9 @@ class PostOptimization:
             Zij = make_sim3(R_rel, t_rel, 1.0)
             graph.add(gtsam.BetweenFactorSimilarity3(symbol('x', i), symbol('x', i+1), Zij, noise7))
         # 噪声模型 (Rot, Trans, Scale)
-        sig_rot = 0.1
-        sig_trans = 0.1
-        sig_scale = 0.1
+        sig_rot = 0.5
+        sig_trans = 0.5
+        sig_scale = 0.5
         noise7 = gtsam.noiseModel.Diagonal.Sigmas(
             np.array([sig_rot, sig_rot, sig_rot,
                     sig_trans, sig_trans, sig_trans,
@@ -1284,6 +1472,7 @@ class PostOptimization:
                 ply_el = PlyElement.describe(vertex, 'vertex')
                 PlyData([ply_el], text=False).write(os.path.join(save_path, 'points.ply'))  # text=True 为 ASCII，False 为 binary
                 save_kitti_poses(self.extrinsic_estimated, os.path.join(save_path, "poses_final.txt"), w2c=True)
+            np.savetxt(os.path.join(save_path, "intrinsics.txt"), self.intrinsics.reshape(-1, 9).numpy())
         pass
 
     def FilterTracksByReprojectionNormalized(self, max_reprojection_error):

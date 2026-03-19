@@ -77,6 +77,11 @@ if __name__ == '__main__':
                         help="start")
     parser.add_argument("--end", type=int, default=100000,
                         help="end")
+    parser.add_argument(
+        "--plot_matching",
+        action="store_true",
+        help="enable running keyframe mode"
+    ) 
     args = parser.parse_args()
     if args.interval < 0:
         args.interval = 10 if args.data_path.endswith('.mp4') else 1
@@ -149,8 +154,8 @@ if __name__ == '__main__':
     # 2. Prepare input data
     # Load the images as VGGT (518 pixels max) and original size
     # the original size will be used for instantsfm refine
-    imgs = (load_and_preprocess_images(args.data_path, interval=args.interval, load_range=[0, 20000])).to(device)
-    imgs_origin: Tensor = load_and_preprocess_images_origin_size(args.data_path, interval=args.interval, load_range=[0, 20000])
+    imgs = (load_and_preprocess_images(args.data_path, interval=args.interval, load_range=[args.start, args.end])).to(device)
+    imgs_origin: Tensor = load_and_preprocess_images_origin_size(args.data_path, interval=args.interval, load_range=[args.start, args.end])
     N, _, h, w = imgs.shape
     h_origin, w_origin = imgs_origin.shape[-2:]
     # from torchvision.utils import save_image
@@ -212,7 +217,7 @@ if __name__ == '__main__':
     keyframe_res_dict = {}
     ## first run for all keyframes
     running_keyframe = args.running_keyframe
-    plot_matching = False
+    plot_matching = args.plot_matching
     if running_keyframe:
         with torch.no_grad():
             with torch.amp.autocast('cuda', dtype=dtype):
@@ -459,7 +464,7 @@ if __name__ == '__main__':
                 keyframe_coords = keyframe_coords[:, center_image_query_y, center_image_query_x]
                 keyframe_conf = keyframe_res_dict[idx_in_list]['finer_matching_AB']['confidence_AB'][idx_in_loop_list][:, center_image_query_y, center_image_query_x].sigmoid()
                 import os
-                os.makedirs(f"matches_keyframe", exist_ok=True)
+                os.makedirs(f"{args.save_path}/matches_keyframe", exist_ok=True)
                 for key_frame_idx in range(len(loop_corres_list)):
 
                     kp1 = []
@@ -483,7 +488,7 @@ if __name__ == '__main__':
                         None,  # 输出图像（设为 None 自动创建）
                         flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS  # 不画未匹配的点
                     )
-                    cv2.imwrite(f"matches_keyframe/{idx_in_list}_{loop_corres_list[key_frame_idx]}.jpg", output_img)
+                    cv2.imwrite(f"{args.save_path}/matches_keyframe/{idx_in_list}_{loop_corres_list[key_frame_idx]}.jpg", output_img)
 
 
         # gather the tracking results from center_img to all related images
@@ -666,7 +671,7 @@ if __name__ == '__main__':
             '''
             if plot_matching:
                 import os
-                os.makedirs(f"matches_{center_img}", exist_ok=True)
+                os.makedirs(f"{args.save_path}/matches_{center_img}", exist_ok=True)
                 kp1 = []
                 kp2 = []
                 valid_point=0
@@ -688,7 +693,7 @@ if __name__ == '__main__':
                     None,  # 输出图像（设为 None 自动创建）
                     flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS  # 不画未匹配的点
                 )
-                cv2.imwrite(f"matches_{center_img}/{center_img}_fine_matches_{window_size*window_index+frame_related}.jpg", output_img)
+                cv2.imwrite(f"{args.save_path}/matches_{center_img}/{center_img}_fine_matches_{window_size*window_index+frame_related}.jpg", output_img)
 
             # os.makedirs(f"matches_{center_img}_coarse", exist_ok=True)
             # kp1 = []
@@ -810,7 +815,9 @@ if __name__ == '__main__':
         final_scale[selected_idx[i]] = 1.0
 
     # perform rotation averaging and global position and bundle adjustment
+    del model, modelX, res, resX, dino_v2_model, loop_detector, weight, selected_imgs
     torch.cuda.empty_cache()
+    os.makedirs(args.save_path, exist_ok=True)
     rotation_estimator = PostOptimization(scale_per_center_image_dict)
     rotation_estimator.EstimateRotations(
         G,
@@ -822,7 +829,9 @@ if __name__ == '__main__':
         scale_per_center_image_dict,
         keyframes_connection_dict,
         loop_results,
+        args.save_path,
     )
+    del depth_conf_list, local_points_list, final_scale, scale_per_center_image_dict
     torch.cuda.empty_cache()
     if args.coarse_loop:
         rotation_estimator.coarse_loop(
@@ -844,8 +853,10 @@ if __name__ == '__main__':
         keyframe_res_dict,
         loop_results,
         selected_idx,
-        imgs
+        imgs,
+        args.save_path
     )  
+    del matching_dict, keyframe_res_dict
     torch.cuda.empty_cache()
     rotation_estimator.BA_iteration(
         args.save_path,

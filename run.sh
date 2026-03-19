@@ -16,7 +16,7 @@ scenes=(
 
 
 data_root="/mnt/bt/dengjunyuan/datasets/tanks_and_temples/image_set"
-save_root="/mnt/bt/dengjunyuan/experiments/pi3x_roma_newlp_10window1an/tnt"
+save_root="/mnt/bt/dengjunyuan/experiments/pi3x_nodis_10window1an0.05dc/tnt"
 
 for scene in "${scenes[@]}"; do
     echo "==================== Running ${scene} ===================="
@@ -26,5 +26,6 @@ for scene in "${scenes[@]}"; do
         --running_keyframe \
         --window_size 10 \
         --anchor_imgs_per_window 1 \
-        --loop_conf 0.5
+        --loop_conf 0.5 \
+        --depth_conf 0.05
 done

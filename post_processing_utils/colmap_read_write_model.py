@@ -562,7 +562,38 @@ def rotmat2qvec(R):
         qvec *= -1
     return qvec
 
+from plyfile import PlyData, PlyElement
 
+def save_points3d_to_ply(points3D, output_path):
+    """
+    points3D: 字典，键为id，值为Point3D对象
+    output_path: 保存路径 (例如 'points.ply')
+    """
+    # 提取所有点的坐标和颜色
+    # points3D.values() 是 Point3D 命名元组
+    xyz = np.array([pt.xyz for pt in points3D.values()], dtype='f4')
+    rgb = np.array([pt.rgb for pt in points3D.values()], dtype='u1')
+
+    # 创建结构化数组
+    # COLMAP 的 rgb 是 0-255，plyfile通常需要 'red', 'green', 'blue'
+    elements = np.empty(len(xyz), dtype=[
+        ('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
+        ('red', 'u1'), ('green', 'u1'), ('blue', 'u1')
+    ])
+    
+    elements['x'] = xyz[:, 0]
+    elements['y'] = xyz[:, 1]
+    elements['z'] = xyz[:, 2]
+    elements['red'] = rgb[:, 0]
+    elements['green'] = rgb[:, 1]
+    elements['blue'] = rgb[:, 2]
+
+    # 创建 PlyElement
+    el = PlyElement.describe(elements, 'vertex')
+    
+    # 保存为 ply 文件
+    PlyData([el], text=False).write(output_path)
+    print(f"Successfully saved {len(xyz)} points to {output_path}")
 def main():
     parser = argparse.ArgumentParser(
         description="Read and write COLMAP binary and text models"
@@ -603,34 +634,55 @@ def main():
 
 if __name__ == "__main__":
     basedir = "/mnt/bt/dengjunyuan/Programmes/Hierarchical-Localization/outputs"
-    for filename in ['Playground']:
-        read_path = os.path.join(basedir, filename, "sfm_superpoint+superglue/models/0")
-        cameras, images, points3D = read_model(read_path, ext=".bin")
+    for filename in os.listdir(basedir):
+        try:
+            read_path = os.path.join(basedir, filename, "0")
+            cameras, images, points3D = read_model(read_path, ext=".bin")
 
-        extrinsics = {}
-        for image_id, image in images.items():
-            # 四元数 (qw, qx, qy, qz)
-            qvec = image.qvec  # shape (4,)
-            # 相机中心 (world position)
-            tvec = image.tvec  # shape (3,) → this is C_w
+            extrinsics = {}
+            intrinsics = {}
+            try:
+                f, cx, cy, _ = cameras[1].params
+            except:
+                f, cx, cy = cameras[1].params
+            I = np.eye(3)
+            I[0, 0] = f
+            I[1, 1] = f
+            I[0, 2] = cx
+            I[1, 2] = cy
+            for image_id, image in images.items():
+                # 四元数 (qw, qx, qy, qz)
+                qvec = image.qvec  # shape (4,)
+                # 相机中心 (world position)
+                tvec = image.tvec  # shape (3,) → this is C_w
 
-            # 将四元数转为旋转矩阵 R (world -> camera)
-            from scipy.spatial.transform import Rotation as R_scipy
-            R = R_scipy.from_quat([qvec[1], qvec[2], qvec[3], qvec[0]]).as_matrix()  # 注意顺序: xyzw
+                # 将四元数转为旋转矩阵 R (world -> camera)
+                from scipy.spatial.transform import Rotation as R_scipy
+                R = R_scipy.from_quat([qvec[1], qvec[2], qvec[3], qvec[0]]).as_matrix()  # 注意顺序: xyzw
 
-            # 构建 4x4 外参矩阵: [R | -R @ C]
-            T = np.eye(4)
-            T[:3, :3] = R
-            T[:3, 3] = tvec  # 注意：t = -R @ C
+                # 构建 4x4 外参矩阵: [R | -R @ C]
+                T = np.eye(4)
+                T[:3, :3] = R
+                T[:3, 3] = tvec  # 注意：t = -R @ C
 
-            extrinsics[image.name] = T
-        import torch
-        sorted_items = sorted(extrinsics.items())
-        extrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
-        extrinsics_tensor = torch.stack(extrinsic_list, dim=0)  # shape: (N, 4, 4)
-        import os
-        os.path.join(".")
-        from save_camera_traj import save_kitti_poses
-        save_path = os.path.join("/mnt/bt/dengjunyuan/datasets/tanks_and_temples/hloc_results", filename)
-        os.makedirs(save_path, exist_ok=True)
-        save_kitti_poses(extrinsics_tensor, os.path.join(save_path, "gt.txt"), w2c=True)
+                extrinsics[image.name] = T
+                intrinsics[image.name] = I
+            import torch
+            sorted_items = sorted(extrinsics.items())
+            extrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
+            extrinsics_tensor = torch.stack(extrinsic_list, dim=0)  # shape: (N, 4, 4)
+
+            sorted_items = sorted(intrinsics.items())
+            intrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
+            intrinsics_tensor = torch.stack(intrinsic_list, dim=0)  # shape: (N, 4, 4)    
+            import os
+            os.path.join(".")
+            from save_camera_traj import save_kitti_poses
+            save_path = os.path.join("/mnt/bt/dengjunyuan/datasets/tanks_and_temples/hloc_results", filename.split('__')[-1])
+            os.makedirs(save_path, exist_ok=True)
+            save_kitti_poses(extrinsics_tensor, os.path.join(save_path, "gt.txt"), w2c=True)
+            np.savetxt(os.path.join(save_path, "intrinsics.txt"), intrinsics_tensor.numpy().reshape(-1, 9))
+            save_points3d_to_ply(points3D, os.path.join(save_path, "points.ply"))
+        except:
+            print(filename)
+            continue

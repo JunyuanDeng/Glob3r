@@ -650,8 +650,8 @@ if __name__ == "__main__":
     import torch
 
 
-    gt_pose_base_dir = "/mnt/bt/dengjunyuan/datasets/tanks_and_temples/hloc_results"
-    aligned_pose_base_dir = "/mnt/bt/dengjunyuan/experiments/pi3_roma/tnt"
+    gt_pose_base_dir = "/mnt/bt/dengjunyuan/datasets/tanks_and_temples/extrinsics"
+    aligned_pose_base_dir = "/mnt/bt/dengjunyuan/experiments/pi3x_roma_newlp_10window1an/tnt"
 
     for scene in os.listdir(aligned_pose_base_dir):
         gt_pose_dir = os.path.join(gt_pose_base_dir, scene, "gt.txt")
