@@ -633,18 +633,23 @@ def main():
 
 
 if __name__ == "__main__":
-    basedir = "/mnt/bt/dengjunyuan/Programmes/Hierarchical-Localization/outputs"
+    # basedir = "/mnt/bt/dengjunyuan/datasets/tanks_and_temples/colmap_ace0"
+    # for filename in os.listdir(basedir):
+    #     read_path = os.path.join(basedir, filename, "0")
+    basedir = "/mnt/bt/dengjunyuan/Programmes/SAIL_Recon_eval/colmap_res/tnt"
     for filename in os.listdir(basedir):
         try:
-            read_path = os.path.join(basedir, filename, "0")
+            read_path = os.path.join(basedir, filename, "sparse/0")
             cameras, images, points3D = read_model(read_path, ext=".bin")
 
             extrinsics = {}
             intrinsics = {}
+            distos = {}
             try:
-                f, cx, cy, _ = cameras[1].params
+                f, cx, cy, disto = cameras[1].params
             except:
                 f, cx, cy = cameras[1].params
+                disto = 0
             I = np.eye(3)
             I[0, 0] = f
             I[1, 1] = f
@@ -667,6 +672,7 @@ if __name__ == "__main__":
 
                 extrinsics[image.name] = T
                 intrinsics[image.name] = I
+                distos[image.name] = disto
             import torch
             sorted_items = sorted(extrinsics.items())
             extrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
@@ -675,13 +681,19 @@ if __name__ == "__main__":
             sorted_items = sorted(intrinsics.items())
             intrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
             intrinsics_tensor = torch.stack(intrinsic_list, dim=0)  # shape: (N, 4, 4)    
+
+            sorted_items = sorted(distos.items())
+            distos_list = [torch.tensor(mat) for name, mat in sorted_items]
+            distos_tensor = torch.stack(distos_list, dim=0)  # shape: (N, 4, 4)   
+            
             import os
             os.path.join(".")
             from save_camera_traj import save_kitti_poses
-            save_path = os.path.join("/mnt/bt/dengjunyuan/datasets/tanks_and_temples/hloc_results", filename.split('__')[-1])
+            save_path = os.path.join("/mnt/bt/dengjunyuan/datasets/tanks_and_temples/colmap_radial", filename.split('__')[-1])
             os.makedirs(save_path, exist_ok=True)
             save_kitti_poses(extrinsics_tensor, os.path.join(save_path, "gt.txt"), w2c=True)
             np.savetxt(os.path.join(save_path, "intrinsics.txt"), intrinsics_tensor.numpy().reshape(-1, 9))
+            np.savetxt(os.path.join(save_path, "distortions.txt"), distos_tensor.numpy().reshape(-1, 1))
             save_points3d_to_ply(points3D, os.path.join(save_path, "points.ply"))
         except:
             print(filename)

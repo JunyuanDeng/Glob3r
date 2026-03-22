@@ -16,16 +16,17 @@ scenes=(
 
 
 data_root="/mnt/bt/dengjunyuan/datasets/tanks_and_temples/image_set"
-save_root="/mnt/bt/dengjunyuan/experiments/pi3x_nodis_10window1an0.05dc/tnt"
+save_root="/mnt/bt/dengjunyuan/experiments/pi3x_10window2an1024pc_undisto/tnt"
 
 for scene in "${scenes[@]}"; do
     echo "==================== Running ${scene} ===================="
-    CUDA_VISIBLE_DEVICES=1 python example_roma.py \
+    CUDA_VISIBLE_DEVICES=0 python example_roma.py \
         --data_path "${data_root}/${scene}" \
         --save_path "${save_root}/${scene}" \
         --running_keyframe \
         --window_size 10 \
-        --anchor_imgs_per_window 1 \
+        --anchor_imgs_per_window 2 \
         --loop_conf 0.5 \
-        --depth_conf 0.05
+        --num_points 1024
+
 done

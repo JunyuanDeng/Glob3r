@@ -36,6 +36,14 @@ EPSILON = 1e-10
 config.INLIER_THRESHOLD_OPTIONS['max_angle_error'] = 5.0
 config.GLOBAL_POSITIONER_OPTIONS['max_num_iterations'] = 300
 
+# functions that reproject points from cameras to images, each function is based on a different camera model
+@map_transform
+def reproject_simple_pinhole(points, ext, int, pp):
+    points_proj = rotate_quat(points, ext)
+    points_proj = points_proj[..., :2] / points_proj[..., 2].unsqueeze(-1)  # add dimension for broadcasting
+    f = int[..., -1].unsqueeze(-1)
+    points_proj = points_proj * f + pp
+    return points_proj
 @map_transform
 def reproject_simple_radial(points, ext, int, pp):
     points_proj = rotate_quat(points, ext)
@@ -1202,7 +1210,7 @@ class PostOptimization:
             THIN_PRISM_FISHEYE = 10
         '''
         camera_info = get_camera_model_info(CameraModelId(2))
-        cost_fn = reproject_simple_radial
+        cost_fn = reproject_simple_radial if camera_type == 2 else reproject_simple_pinhole
 
         class ReprojNonBatched(nn.Module):
             def __init__(self, extrinsics, intrinsics, points_3d, shared):
@@ -1248,10 +1256,15 @@ class PostOptimization:
 
         for image_idx, ext in enumerate(self.extrinsic_estimated):
             extrinsics_list.append(pp.mat2SE3(ext).tensor())
-            intrinsics_list.append(torch.tensor([
-                (self.intrinsics[image_idx, 0, 0] + self.intrinsics[image_idx, 1, 1])/2,
-                self.distorction_coeffs[image_idx] 
-            ]))
+            if camera_type == 2:
+                intrinsics_list.append(torch.tensor([
+                    (self.intrinsics[image_idx, 0, 0] + self.intrinsics[image_idx, 1, 1])/2,
+                    self.distorction_coeffs[image_idx] 
+                ]))
+            else:
+                intrinsics_list.append(torch.tensor([
+                    (self.intrinsics[image_idx, 0, 0] + self.intrinsics[image_idx, 1, 1])/2
+                ]))
         extrinsics = torch.stack(extrinsics_list, dim=0).to(device).to(torch.float64)
         
         if shared_intrinsics:
@@ -1350,7 +1363,10 @@ class PostOptimization:
         ):
 
         updated_camera_extrinsics = pp.SE3(extrinsics).matrix().cpu()
-        updated_distortion_coeffs = intrinsics[..., 1:].detach().cpu()
+        try:
+            updated_distortion_coeffs = intrinsics[..., 1:].detach().cpu()
+        except:
+            updated_distortion_coeffs = None
         updated_focal_lengths = intrinsics[:, 0].detach().cpu()
         updated_points_3d = points_3d.detach().cpu()
 
@@ -1366,10 +1382,12 @@ class PostOptimization:
         valid_list = torch.ones(len(self.tracking_points_3d_estimated), dtype=torch.bool)
         valid_list[self.invalid_points] = False
         self.tracking_points_3d_estimated[valid_list] = updated_points_3d.clone()
-        self.distorction_coeffs = updated_distortion_coeffs.clone()
+        if updated_distortion_coeffs != None:
+            self.distorction_coeffs = updated_distortion_coeffs.clone()
         if shared_intrinsics:
             self.intrinsics = self.intrinsics.repeat(self.N, 1, 1)
-            self.distorction_coeffs = self.distorction_coeffs.repeat(self.N, 1)
+            if updated_distortion_coeffs != None:
+                self.distorction_coeffs = self.distorction_coeffs.repeat(self.N, 1)
 
         pass
 
@@ -1473,6 +1491,7 @@ class PostOptimization:
                 PlyData([ply_el], text=False).write(os.path.join(save_path, 'points.ply'))  # text=True 为 ASCII，False 为 binary
                 save_kitti_poses(self.extrinsic_estimated, os.path.join(save_path, "poses_final.txt"), w2c=True)
             np.savetxt(os.path.join(save_path, "intrinsics.txt"), self.intrinsics.reshape(-1, 9).numpy())
+            np.savetxt(os.path.join(save_path, "distortions.txt"), self.distorction_coeffs.numpy())
         pass
 
     def FilterTracksByReprojectionNormalized(self, max_reprojection_error):
@@ -1500,7 +1519,7 @@ class PostOptimization:
         feature_undisto = kornia.geometry.calibration.undistort_points(
                                             feature_2d.unsqueeze(1),
                                             intrinsics,
-                                            torch.hstack([disto_coeff, torch.zeros(num_valid, 3)]),
+                                            torch.hstack([disto_coeff, torch.zeros(num_valid, 3)]) if disto_coeff.shape[1] != 0 else torch.zeros(num_valid, 4),
                                             torch.eye(3).unsqueeze(0)
                                         ).squeeze()
 
