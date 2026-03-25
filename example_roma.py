@@ -13,7 +13,8 @@ from tqdm import tqdm
 from pi3.utils.basic import load_images_as_tensor, write_ply, load_and_preprocess_images, load_and_preprocess_images_origin_size
 from pi3.utils.geometry import depth_edge
 from pi3.models.pi3post import Pi3
-from pi3.models.pi3x import Pi3X
+#from pi3.models.pi3x import Pi3X
+from pi3.models.pi3x_training import Pi3X
 
 from pi3.utils.device import to_cpu
 from pi3.utils.geometry import homogenize_points
@@ -53,7 +54,7 @@ if __name__ == '__main__':
                         help="num_points per view")
     parser.add_argument("--anchor_imgs_per_window", type=int, default=2,
                         help="anchor_imgs_per_window")
-    parser.add_argument("--ckpt", type=str, default="/mnt/bt/dengjunyuan/Programmes/Pi3/outputs/pi3_geo_matching_refinev2/ckpts/best_model/pytorch_model.bin",
+    parser.add_argument("--ckpt", type=str, default="/mnt/bt/dengjunyuan/Programmes/Pi3X/outputs/pi3x_matching_coarse/ckpts/best_model/pytorch_model.bin",
                         help="Path to the model checkpoint file. Default: None")
     parser.add_argument("--device", type=str, default='cuda',
                         help="Device to run inference on ('cuda' or 'cpu'). Default: 'cuda'")
@@ -100,35 +101,41 @@ if __name__ == '__main__':
     print(f"Loading model...")
     device = torch.device(args.device)
     if args.ckpt is not None:
-        model = Pi3(
-            train_conf=True,
-            load_vggt=False,
-            fine_matching=True,
-            fine_matching_ckpt='ckpts/roma_model_refiners_part.pth',
-            geo_prediction=True
-        ).to(device).eval()
+        # model = Pi3(
+        #     train_conf=True,
+        #     load_vggt=False,
+        #     fine_matching=True,
+        #     fine_matching_ckpt='ckpts/roma_model_refiners_part.pth',
+        #     geo_prediction=True
+        # ).to(device).eval()
         from safetensors.torch import load_file
-        weight = load_file("/mnt/bt/dengjunyuan/Programmes/Pi3/ckpts/model.safetensors")
-        missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
-        modelX = Pi3X().to(device).eval()
+        # weight = load_file("/mnt/bt/dengjunyuan/Programmes/Pi3/ckpts/model.safetensors")
+        # missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
+        modelX = Pi3X(
+            use_multimodal=False,
+            geo_prediction=True,
+            coarse_matching=True,
+            fine_matching=True,
+            fine_matching_ckpt='ckpts/roma_model_refiners_part.pth'
+            ).to(device).eval()
         
         ## ==============================================================================================================
         ## load original model
         ## ==============================================================================================================
         
-        modelX.load_state_dict(load_file("/mnt/bt/dengjunyuan/weight/pi3X/model.safetensors"))
+        missing_keys, unexpected_keys = modelX.load_state_dict(torch.load(args.ckpt), strict=False)
         # weight = load_file("/mnt/bt/dengjunyuan/Programmes/Pi3/ckpts/model.safetensors")
         # missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
-        # print(f"Missing keys: {missing_keys}")
-        # print(f"Unexpected keys: {unexpected_keys}")
+        print(f"Missing keys: {missing_keys}")
+        print(f"Unexpected keys: {unexpected_keys}")
 
-        if args.ckpt.endswith('.safetensors'):
-            from safetensors.torch import load_file
-            weight = load_file(args.ckpt)
-        else:
-            weight = torch.load(args.ckpt, map_location=device, weights_only=False)
+        # if args.ckpt.endswith('.safetensors'):
+        #     from safetensors.torch import load_file
+        #     weight = load_file(args.ckpt)
+        # else:
+        #     weight = torch.load(args.ckpt, map_location=device, weights_only=False)
         
-        missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
+        # missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
         # print(f"Missing keys: {missing_keys}")
         # print(f"Unexpected keys: {unexpected_keys}")
 
@@ -223,11 +230,10 @@ if __name__ == '__main__':
             with torch.amp.autocast('cuda', dtype=dtype):
                 for loop_center, loop_list in tqdm(loop_results.items()):
                     keyframe_res_dict[loop_center] = (to_cpu(
-                        model.inference(
+                        modelX.inference(
                                 imgs[selected_idx][loop_list][None],  # Add batch dimension
                                 imgs[selected_idx][loop_list][None],  # Add batch dimension
-                                tracking_idx=[0],
-                                save_mem=True if len(loop_list) > processing_window else False,
+                                tracking_idx=[0]
                             )
                     ))
         # import torch.nn.functional as F
@@ -254,87 +260,7 @@ if __name__ == '__main__':
         #     warped_invalid = keyframe_res['finer_matching_AB']['confidence_AB'][track_idx, other_indices, ..., 0].sigmoid() < keyframe_tracking_conf_thres
         #     warped[warped_invalid.unsqueeze(1).repeat(1, 3, 1, 1)] = 0
         #     save_image(torch.cat([imgs[selected_idx][track_idx:track_idx+1], warped]), f"keyframe_warp/warped_{track_idx}.png")
-    '''
-    plot the matching results of the keyframes
-    '''
-        # depth_conf = torch.sigmoid(keyframe_res['conf'][..., 0])
-        # import cv2
-        # import os
-        # os.makedirs("matches", exist_ok=True)
-        # for matching_number in range(len(selected_idx)):
-        #     for i in range(len(selected_idx)):
-        #         kp1 = []
-        #         kp2 = []
-        #         valid_point=0
-        #         for idx, (x, y) in enumerate(keyframe_res['tracking_result']['track_list'][matching_number][0][i]):
-        #             x_round = x.round().long()
-        #             y_round = y.round().long()
-        #             if x >=0 and y >= 0 and keyframe_res['tracking_result']["conf"][matching_number][0][i][idx]>tracking_conf_thres and x_round < w and y_round < h and depth_conf[0][i, y_round, x_round]>depth_conf_thres:
-        #                 kp1.append(cv2.KeyPoint(float(query_points[matching_number][0, idx][0])*scale_w, float(query_points[matching_number][0, idx][1])*scale_h, 0.5))
-        #                 kp2.append(cv2.KeyPoint(float(x)*scale_w, float(y)*scale_h, 0.5))
-        #                 valid_point+=1
-        #         if valid_point == 0:
-        #             print(f"no match for  pair {matching_number} <-> {i}")
-        #             continue
-        #         matches = [cv2.DMatch(i, i, 0) for i in range(valid_point)]
 
-        #         output_img = cv2.drawMatches(
-        #             (imgs_origin[selected_idx[matching_number]].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp1,
-        #             (imgs_origin[selected_idx[i]].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp2,
-        #             matches,
-        #             None,  # 输出图像（设为 None 自动创建）
-        #             flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS  # 不画未匹配的点
-        #         )
-        #         cv2.imwrite(f"matches/{matching_number}_matches_{i}.jpg", output_img)
-        # import os
-        # os.makedirs(f"matches", exist_ok=True)
-        # kp1 = []
-        # kp2 = []
-        # valid_point=0
-        # for idx, (x, y) in enumerate(coords[0][frame_related][tracking_mask][sorted_indices]):
-        #     if x >=0 and y >= 0 and conf[0, frame_related][tracking_mask][sorted_indices][idx]>tracking_conf_thres:
-        #         print(matching_dict[center_img]['vis'][0, frame_related][tracking_mask][sorted_indices][idx], conf[0, frame_related][tracking_mask][sorted_indices][idx])
-        #         kp1.append(cv2.KeyPoint(float(center_image_query[tracking_mask][sorted_indices][idx][0])*scale_w, float(center_image_query[tracking_mask][sorted_indices][idx][1] * scale_h), 0.5))
-        #         kp2.append(cv2.KeyPoint(float(x)*scale_w, float(y)* scale_h, 0.5))
-        #         valid_point+=1
-        # if valid_point == 0:
-        #     print(f"no refined match for  pair {center_img} <-> {window_size*window_index+frame_related}")
-        #     continue
-        # matches = [cv2.DMatch(i, i, 0) for i in range(valid_point)]
-
-        # output_img = cv2.drawMatches(
-        #     (imgs_origin[center_img].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp1,
-        #     (imgs_origin[window_size*window_index+frame_related].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp2,
-        #     matches,
-        #     None,  # 输出图像（设为 None 自动创建）
-        #     flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS  # 不画未匹配的点
-        # )
-        # cv2.imwrite(f"matches_{center_img}/{center_img}_fine_matches_{window_size*window_index+frame_related}.jpg", output_img)
-        # for matching_number in range(len(selected_idx)):
-        #     for i in range(len(selected_idx)):
-        #         kp1 = []
-        #         kp2 = []
-        #         valid_point=0
-        #         for idx, (x, y) in enumerate(keyframe_res['tracking_result']['fine_track_list'][matching_number][0][i]):
-        #             x_round = (x/scale_w).round().long().item()
-        #             y_round = (y/scale_h).round().long().item()
-        #             if x >=0 and y >= 0 and keyframe_res['tracking_result']["vis"][matching_number][0][i][idx] > 0.01 and keyframe_res['tracking_result']["conf"][matching_number][0][i][idx]>tracking_conf_thres and x_round < w and y_round < h and depth_conf[0][i, y_round, x_round]>depth_conf_thres:
-        #                 kp1.append(cv2.KeyPoint(float(query_points[matching_number][0, idx][0])*scale_w, float(query_points[matching_number][0, idx][1])*scale_h, 0.5))
-        #                 kp2.append(cv2.KeyPoint(float(x), float(y), 0.5))
-        #                 valid_point+=1
-        #         if valid_point == 0:
-        #             print(f"no refined match for  pair {matching_number} <-> {i}")
-        #             continue
-        #         matches = [cv2.DMatch(i, i, 0) for i in range(valid_point)]
-
-        #         output_img = cv2.drawMatches(
-        #             (imgs_origin[selected_idx[matching_number]].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp1,
-        #             (imgs_origin[selected_idx[i]].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp2,
-        #             matches,
-        #             None,  # 输出图像（设为 None 自动创建）
-        #             flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS  # 不画未匹配的点
-        #         )
-        #         cv2.imwrite(f"matches/{matching_number}_fine_vis_matches_{i}.jpg", output_img)
 
     for window_i in tqdm(range(np.ceil(N/window_size).astype(int)-1)):
         # the start and end images idx of the window
@@ -347,14 +273,20 @@ if __name__ == '__main__':
         with torch.no_grad():
             with torch.amp.autocast('cuda', dtype=dtype):
                 torch.cuda.empty_cache()
-                res = to_cpu(
-                    model.inference(
-                            imgs[imgs_idx_start:imgs_idx_end][None],  # Add batch dimension
-                            imgs[imgs_idx_start:imgs_idx_end][None],  # Add batch dimension
-                            tracking_idx=tracking_idx
+                # res = to_cpu(
+                #     model.inference(
+                #             imgs[imgs_idx_start:imgs_idx_end][None],  # Add batch dimension
+                #             imgs[imgs_idx_start:imgs_idx_end][None],  # Add batch dimension
+                #             tracking_idx=tracking_idx
+                #         )
+                #     )
+                resX = to_cpu(
+                    modelX.inference(
+                        imgs[imgs_idx_start:imgs_idx_end][None],
+                        imgs[imgs_idx_start:imgs_idx_end][None],
+                        tracking_idx=tracking_idx
                         )
                     )
-                resX = to_cpu(modelX(imgs[imgs_idx_start:imgs_idx_end][None]))
                 local_points_list.append(resX["local_points"])
                 camera_relative_poses.append(resX["camera_relative_poses"])
                 depth_conf_list.append(resX["conf"])
@@ -364,8 +296,8 @@ if __name__ == '__main__':
                 for img_num, center_image_idx in enumerate(anchor_imgs_idx):
                     if center_image_idx not in matching_dict:
                         matching_dict[center_image_idx] = {
-                            "warp": res['finer_matching_AB']['warp_AB'][img_num:img_num+1],
-                            "conf": res['finer_matching_AB']['confidence_AB'][img_num:img_num+1, ..., 0].sigmoid()
+                            "warp": resX['finer_matching_AB']['warp_AB'][img_num:img_num+1],
+                            "conf": resX['finer_matching_AB']['confidence_AB'][img_num:img_num+1, ..., 0].sigmoid()
                         }
                     # if there is already a keyframe in the dict, we compare the confidence of the new keyframe with the existing one
                     # we processing the overlapping region and replace the existing one if the new one has higher confidence
@@ -377,11 +309,11 @@ if __name__ == '__main__':
                         # forming 60 frames.
                         matching_dict[center_image_idx]['warp'] = torch.cat([
                             matching_dict[center_image_idx]['warp'], 
-                            res['finer_matching_AB']['warp_AB'][img_num:img_num+1][:, window_size:]
+                            resX['finer_matching_AB']['warp_AB'][img_num:img_num+1][:, window_size:]
                         ], dim=1)
                         matching_dict[center_image_idx]['conf'] = torch.cat([
                             matching_dict[center_image_idx]['conf'], 
-                            res['finer_matching_AB']['confidence_AB'][img_num:img_num+1, window_size:, ..., 0].sigmoid()
+                            resX['finer_matching_AB']['confidence_AB'][img_num:img_num+1, window_size:, ..., 0].sigmoid()
                         ], dim=1)
                         
 
@@ -815,7 +747,7 @@ if __name__ == '__main__':
         final_scale[selected_idx[i]] = 1.0
 
     # perform rotation averaging and global position and bundle adjustment
-    del model, modelX, res, resX, dino_v2_model, loop_detector, weight, selected_imgs
+    del modelX, resX, dino_v2_model, loop_detector, selected_imgs
     torch.cuda.empty_cache()
     os.makedirs(args.save_path, exist_ok=True)
     rotation_estimator = PostOptimization(scale_per_center_image_dict)

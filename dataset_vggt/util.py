@@ -733,7 +733,7 @@ def read_image_cv2(path: str, rgb: bool = True) -> np.ndarray:
 
 #     return d
 
-def read_depth(path, scale_adjustment=1.0, options=cv2.IMREAD_UNCHANGED, png_depth_scale=None, valid_threshold=1e9) -> np.ndarray:
+def read_depth(path, scale_adjustment=1.0, options=cv2.IMREAD_UNCHANGED, png_depth_scale=None, valid_threshold=1e9, matrix_city=False) -> np.ndarray:
 
     """ 
     Open an image or a depthmap with opencv-python.
@@ -741,10 +741,14 @@ def read_depth(path, scale_adjustment=1.0, options=cv2.IMREAD_UNCHANGED, png_dep
 
     if path.endswith(('.exr', 'EXR')):
         options = cv2.IMREAD_ANYDEPTH
+        if matrix_city:
+            options = cv2.IMREAD_ANYDEPTH | cv2.IMREAD_ANYCOLOR
     if path.endswith(('.npy')):
         depth = np.load(path)
     else:
         depth = cv2.imread(path, options)
+        if matrix_city:
+            depth = depth[..., 0]
     if depth is None:
         raise IOError(f'Could not load depth image={path} with {options}')
 

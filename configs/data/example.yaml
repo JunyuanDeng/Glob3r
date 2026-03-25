@@ -17,6 +17,7 @@ train:
             + 60000 @ Vggt_BaseDataset(dataset_label='DL3DV', annotation_location='dl3dv_annotations', dset='5K', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
             + 60000 @ Vggt_BaseDataset(dataset_label='DL3DV', annotation_location='dl3dv_annotations', dset='6K', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
             + 60000 @ Vggt_BaseDataset(dataset_label='DL3DV', annotation_location='dl3dv_annotations', dset='7K', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
+            + 420000 @ Vggt_BaseDataset(dataset_label='Co3dv2', annotation_location='co3dv2_annotations', dset='', depth_scale=65535, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=512, common_config=common_config, aug_seed=aug_seed) \
             + 420000 @ Vggt_BaseDataset(dataset_label='ArkitScenes', annotation_location='arkitscene_annotations', dset='Training', depth_scale=1000.0, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed) \
             + 42000 @ Vggt_BaseDataset(dataset_label='ArkitScenesHigh', annotation_location='arkitsceneHigh_annotations', dset='Training', depth_scale=1000.0, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed) \
             + 420000 @ Vggt_BaseDataset(dataset_label='BlendedMVS', annotation_location='blendedmvs_annotations', dset='', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
@@ -27,9 +28,10 @@ train:
             + 42000 @ Vggt_BaseDataset(dataset_label='ScanNetpp', annotation_location='scannetpp_annotations', dset='', depth_scale=1000.0, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed) \
             + 420000 @ Vggt_BaseDataset(dataset_label='TartanAir', annotation_location='tartanair_annotations', dset='', depth_scale=None, depth_valid_threshold=1000, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
             + 42000 @ Vggt_BaseDataset(dataset_label='Vkitti', annotation_location='vkitti_annotations', dset='', depth_scale=100.0, depth_valid_threshold=655, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed) \
+            + 42000 @ Vggt_BaseDataset(dataset_label='Unreal4k', annotation_location='unreal4k_annotations', dset='', depth_scale=None, depth_valid_threshold=1000, min_percentile=-1, max_percentile=99, top_k=512, common_config=common_config, aug_seed=aug_seed) \
             + 420000 @ Vggt_BaseDataset(dataset_label='WildRGBD', annotation_location='wildrgbd_annotations', dset='', depth_scale=1000.0, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed)"
   #total: 7501220
-
+  
   # dataset: " 284830 @ Vggt_BaseDataset(dataset_label='DL3DV', annotation_location='dl3dv_annotations', dset='1K', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
   #          + 336502 @ Vggt_BaseDataset(dataset_label='DL3DV', annotation_location='dl3dv_annotations', dset='2K', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
   #          + 307326 @ Vggt_BaseDataset(dataset_label='DL3DV', annotation_location='dl3dv_annotations', dset='3K', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
@@ -97,10 +99,7 @@ test:
   sampler_seed: 37 # this seed is for data sampling while the dataset seed are for data processing. this seed determine the order of data loading.
   aug_seed: 666
 
-  dataset: "100 @ Vggt_BaseDataset(dataset_label='ArkitScenesHigh', annotation_location='arkitsceneHigh_annotations', dset='Validation', depth_scale=1000.0, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed) \
-          + 100 @ Vggt_BaseDataset(dataset_label='ScanNet', annotation_location='scannet_annotations', dset='scans_test', depth_scale=1000.0, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed) \ 
-          + 100 @ Vggt_BaseDataset(dataset_label='BlendedMVS', annotation_location='blendedmvs_annotations', dset='', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \
-          + 100 @ Vggt_BaseDataset(dataset_label='Hypersim', annotation_location='hypersim_annotations', dset='', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed)"
+  dataset: "100 @ Vggt_BaseDataset(dataset_label='Hypersim', annotation_location='hypersim_annotations', dset='', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=99, top_k=64, common_config=common_config, aug_seed=aug_seed)"
 
   common_config:  # common config for evaluation
     random_rank: true

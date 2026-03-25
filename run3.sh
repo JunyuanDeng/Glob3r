@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-data_root="/mnt/bt/dengjunyuan/datasets/waymo/dataset"
-save_root_base="/mnt/bt/dengjunyuan/experiments/pix_roma_newlp_20window2an0.5dc0.85tc/waymo"
+data_root="/mnt/bt/dengjunyuan/datasets/waymo2/dataset"
+save_root_base="/mnt/bt/dengjunyuan/experiments/pix_roma_newlp_20window2an0.5dc0.85tc/waymo2_new"
 
 # 逆序遍历 data_root 下的一级子目录
 while IFS= read -r scene_dir; do
@@ -22,4 +22,4 @@ while IFS= read -r scene_dir; do
         --coarse_loop \
         --depth_conf 0.5 \
         --tracking_conf 0.85
-done < <(find "$data_root" -mindepth 1 -maxdepth 1 -type d -printf '%p\n' | sed -n '1,3p')
+done < <(find "$data_root" -mindepth 1 -maxdepth 1 -type d -printf '%p\n')

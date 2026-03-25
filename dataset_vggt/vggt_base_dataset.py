@@ -44,7 +44,7 @@ class Vggt_BaseDataset (EasyDataset):
 
         assert dataset_label != '' and annotation_location != '', 'Please specify a dataset and tell its annotation location ! ! !'
         #!hjr --------------------- For inheriting some properties by sub datasets ---------------------
-        self.own_path ="/mnt/bt/datasets_supp/processed"
+        self.own_path ="/mnt/bt/datasets_supp/processed" if dataset_label != 'Co3dv2' else "/not/right"
         self.annotation_path = osp.join(self.own_path, "annotations")
         self.annotation_location = osp.join(self.annotation_path, annotation_location)
         if osp.exists(self.annotation_location):
@@ -613,7 +613,11 @@ class Vggt_BaseDataset (EasyDataset):
 
 
             rgb_image = read_image_cv2(impath) #! h w 3
-            depthmap = read_depth(depthpath, png_depth_scale=self.depth_scale, valid_threshold=self.depth_valid_threshold) #! h w
+            depthmap = read_depth(
+                depthpath, 
+                png_depth_scale=self.depth_scale, 
+                valid_threshold=self.depth_valid_threshold,
+                matrix_city=self.dataset_label.lower().startswith('matrix')) #! h w
             if self.joblib_dict["max_depths"] != None:
                 max_depth = max_depths_list[i]
                 depthmap = depthmap * np.nan_to_num(max_depth)
