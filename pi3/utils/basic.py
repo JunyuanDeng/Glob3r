@@ -392,7 +392,7 @@ def write_ply(
     ply_data.write(path)
 
 
-def load_and_preprocess_images(path, interval, load_range=None, mode="crop", target_size=518):
+def load_and_preprocess_images(path, interval, load_range=None, mode="crop", target_size=518, return_img_list=False):
     """
     A quick start function to load and preprocess images for model input.
     This assumes the images should have the same shape for easier batching, but our model can also work well with different shapes.
@@ -555,11 +555,13 @@ def load_and_preprocess_images(path, interval, load_range=None, mode="crop", tar
         # Verify shape is (1, C, H, W)
         if images.dim() == 3:
             images = images.unsqueeze(0)
+    if return_img_list:
+        return images, image_path_list
+    else:
+        return images
 
-    return images
 
-
-def load_and_preprocess_images_origin_size(path, interval, load_range=None, mode="crop"):
+def load_and_preprocess_images_origin_size(path, interval, load_range=None, mode="crop", return_img_list=False):
     """
     A quick start function to load and preprocess images for model input.
     This assumes the images should have the same shape for easier batching, but our model can also work well with different shapes.
@@ -680,4 +682,7 @@ def load_and_preprocess_images_origin_size(path, interval, load_range=None, mode
         if images.dim() == 3:
             images = images.unsqueeze(0)
 
-    return images
+    if return_img_list:
+        return images, image_path_list
+    else:
+        return images

@@ -10,6 +10,7 @@ model:
     matching_coarse_downsample: 4
     use_multimodal: False
     geo_prediction: False
+    train_all: False
 
 
 loss:

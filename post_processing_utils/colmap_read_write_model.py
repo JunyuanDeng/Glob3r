@@ -636,26 +636,46 @@ if __name__ == "__main__":
     # basedir = "/mnt/bt/dengjunyuan/datasets/tanks_and_temples/colmap_ace0"
     # for filename in os.listdir(basedir):
     #     read_path = os.path.join(basedir, filename, "0")
-    basedir = "/mnt/bt/dengjunyuan/Programmes/SAIL_Recon_eval/colmap_res/tnt"
+    basedir = "/mnt/bt/dengjunyuan/Programmes/colmap/res/tnt20windows_0.2op_512pts_0.6tf"
+    datadir = "/mnt/bt/dengjunyuan/datasets/tanks_and_temples/image_set"
+    extensions = ('.png', '.jpg', '.PNG', '.JPG')
     for filename in os.listdir(basedir):
         try:
-            read_path = os.path.join(basedir, filename, "sparse/0")
+            read_path = os.path.join(basedir, filename, "sparse_global/0")
             cameras, images, points3D = read_model(read_path, ext=".bin")
+
+            img_num = len([f for f in os.listdir(os.path.join(datadir, filename)) if f.endswith(extensions) ])
 
             extrinsics = {}
             intrinsics = {}
             distos = {}
-            try:
-                f, cx, cy, disto = cameras[1].params
-            except:
-                f, cx, cy = cameras[1].params
-                disto = 0
-            I = np.eye(3)
-            I[0, 0] = f
-            I[1, 1] = f
-            I[0, 2] = cx
-            I[1, 2] = cy
+            # try:
+            #     f, cx, cy, disto = cameras[1].params
+            # except:
+            #     f, cx, cy = cameras[1].params
+            #     disto = 0
+            # try:
+            #     fx, fy, cx, cy, disto = cameras[0].params
+            # except:
+            #     fx, cx, cy = cameras[0].params
+            #     disto = 0
+            # I = np.eye(3)
+            # I[0, 0] = fx
+            # I[1, 1] = fy
+            # I[0, 2] = cx
+            # I[1, 2] = cy
             for image_id, image in images.items():
+                fx = cameras[1].params[0]
+                cx = cameras[1].params[1]
+                cy = cameras[1].params[2]
+                #fx, fy, c = cameras[image_id].params[0], cameras[image_id].params[1], cameras[image_id].params[2]
+                fy = fx
+                disto = cameras[1].params[3]
+                I = np.eye(3)
+                I[0, 0] = fx
+                I[1, 1] = fy
+                I[0, 2] = cx
+                I[1, 2] = cy
                 # 四元数 (qw, qx, qy, qz)
                 qvec = image.qvec  # shape (4,)
                 # 相机中心 (world position)
@@ -674,22 +694,52 @@ if __name__ == "__main__":
                 intrinsics[image.name] = I
                 distos[image.name] = disto
             import torch
-            sorted_items = sorted(extrinsics.items())
-            extrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
-            extrinsics_tensor = torch.stack(extrinsic_list, dim=0)  # shape: (N, 4, 4)
-
-            sorted_items = sorted(intrinsics.items())
-            intrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
-            intrinsics_tensor = torch.stack(intrinsic_list, dim=0)  # shape: (N, 4, 4)    
-
-            sorted_items = sorted(distos.items())
-            distos_list = [torch.tensor(mat) for name, mat in sorted_items]
-            distos_tensor = torch.stack(distos_list, dim=0)  # shape: (N, 4, 4)   
             
+            extrinsic_list = []
+            valid_num = len(extrinsics)
+            if valid_num == img_num:
+                sorted_items = sorted(extrinsics.items())
+                extrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
+                extrinsics_tensor = torch.stack(extrinsic_list, dim=0)  # shape: (N, 4, 4)
+
+                sorted_items = sorted(intrinsics.items())
+                intrinsic_list = [torch.tensor(mat) for name, mat in sorted_items]
+                intrinsics_tensor = torch.stack(intrinsic_list, dim=0)  # shape: (N, 4, 4)    
+
+                sorted_items = sorted(distos.items())
+                distos_list = [torch.tensor(mat) for name, mat in sorted_items]
+                distos_tensor = torch.stack(distos_list, dim=0)  # shape: (N, 4, 4)   
+            else:
+                extrinsic_list = [torch.eye(4) for _ in range(img_num)]
+                intrinsic_list = [torch.eye(3) for _ in range(img_num)]
+                distos_list = [torch.tensor(0) for _ in range(img_num)]
+                valid_list = []
+                for name, mat in sorted(extrinsics.items()):
+                    valid_list.append(int(name.split('.')[0])-1)
+                    extrinsic_list[int(name.split('.')[0])-1] = torch.tensor(mat)
+                for name, mat in sorted(intrinsics.items()):
+                    intrinsic_list[int(name.split('.')[0])-1] = torch.tensor(mat)
+                for name, mat in sorted(distos.items()):
+                    distos_list[int(name.split('.')[0])-1] = torch.tensor(mat)
+                invalid_list = list(set(range(img_num)) - set(valid_list))
+                invalid_list.sort()  # 如果需要按顺序排列，记得调用 sort()
+                for i in invalid_list:
+                    if i ==0:
+                        extrinsic_list[i] = extrinsic_list[valid_list[0]]
+                        intrinsic_list[i] = intrinsic_list[valid_list[0]]
+                        distos_list[i] = distos_list[valid_list[0]]
+                    else:
+                        extrinsic_list[i] = extrinsic_list[i-1]
+                        intrinsic_list[i] = intrinsic_list[i-1]
+                        distos_list[i] = distos_list[i-1]
+                print("invalid_list for ", filename, ": ", invalid_list)
+                extrinsics_tensor = torch.stack(extrinsic_list, dim=0)  # shape: (N, 4, 4)
+                intrinsics_tensor = torch.stack(intrinsic_list, dim=0)  # shape: (N, 4, 4)   
+                distos_tensor = torch.stack(distos_list, dim=0)  # shape: (N, 4, 4)   
             import os
             os.path.join(".")
             from save_camera_traj import save_kitti_poses
-            save_path = os.path.join("/mnt/bt/dengjunyuan/datasets/tanks_and_temples/colmap_radial", filename.split('__')[-1])
+            save_path = os.path.join("/mnt/bt/dengjunyuan/datasets/tanks_and_temples/glomap_res_ourgraph20windows_0.2op_512pts_0.6tf/radial", filename.split('__')[-1])
             os.makedirs(save_path, exist_ok=True)
             save_kitti_poses(extrinsics_tensor, os.path.join(save_path, "gt.txt"), w2c=True)
             np.savetxt(os.path.join(save_path, "intrinsics.txt"), intrinsics_tensor.numpy().reshape(-1, 9))

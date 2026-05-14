@@ -31,7 +31,7 @@ from post_processing_utils.feature_extractor import extract_keypoints, initializ
 from LoopModels.LoopModel import LoopDetector
 from loop_utils.config_utils import load_config
 from loop_utils.connected_component import merge_indices, build_index_multi, get_sorted_adjacency, get_special_sorted_adjacency
-
+from post_processing_utils.triangulate import triangulate_per_candidate
 def seed_all_random_engines(seed: int) -> None:
     import random
     np.random.seed(seed)
@@ -54,7 +54,7 @@ if __name__ == '__main__':
                         help="num_points per view")
     parser.add_argument("--anchor_imgs_per_window", type=int, default=2,
                         help="anchor_imgs_per_window")
-    parser.add_argument("--ckpt", type=str, default="/mnt/bt/dengjunyuan/Programmes/Pi3X/outputs/pi3x_matching_coarse/ckpts/best_model/pytorch_model.bin",
+    parser.add_argument("--ckpt", type=str, default="/mnt/bt/dengjunyuan/Programmes/Pi3X/outputs/pi3x_matching_refine/ckpts/best_model/pytorch_model.bin",
                         help="Path to the model checkpoint file. Default: None")
     parser.add_argument("--device", type=str, default='cuda',
                         help="Device to run inference on ('cuda' or 'cpu'). Default: 'cuda'")
@@ -68,8 +68,15 @@ if __name__ == '__main__':
         action="store_true",
         help="enable running keyframe mode"
     )    
+    parser.add_argument(
+        "--save_dense",
+        action="store_true",
+        help="save_dense pts"
+    )  
     parser.add_argument("--depth_conf", type=float, default=0.1,
                         help="depth_conf")
+    parser.add_argument("--pgo_noise", type=float, default=0.1,
+                        help="pgo_noise")
     parser.add_argument("--tracking_conf", type=float, default=0.7,
                         help="tracking_conf")
     parser.add_argument("--loop_conf", type=float, default=0.6,
@@ -317,6 +324,19 @@ if __name__ == '__main__':
                         ], dim=1)
                         
 
+    # scale_between_window = []
+    # for wind_idx in range(len(depth_conf_list)-1):
+    #     depth_conf_overlap = torch.logical_and(
+    #         depth_conf_list[wind_idx][0, window_size:window_size*2].expand(-1, -1, -1, 3).sigmoid()>(depth_conf_thres*2),
+    #         depth_conf_list[wind_idx+1][0, :window_size].expand(-1, -1, -1, 3).sigmoid()>(depth_conf_thres*2)
+    #         )
+    #     scale_between_window.append(
+    #         (local_points_list[wind_idx][0, window_size:window_size*2][depth_conf_overlap] / 
+    #         (local_points_list[wind_idx+1][0, :window_size])[depth_conf_overlap]).median().item()
+    #     )
+    # cumulative_scales = np.cumprod(scale_between_window)
+    # all_scales = np.concatenate(([1.0], cumulative_scales))
+
     # average camera intrinsic
     result_intrinsic = torch.zeros((N, 3, 3), dtype=intrinsic_normalized_list[0].dtype, device=intrinsic_normalized_list[0].device)
     count_intrinsic  = torch.zeros(N, dtype=torch.int32, device=intrinsic_normalized_list[0].device)
@@ -525,14 +545,16 @@ if __name__ == '__main__':
                 continue
             # if frame_related < processing_window meaning we can use current processing window to query the depth and pose
             if frame_related < processing_window:
-                frame_related_depth = local_points_list[window_index][0, frame_related]
+                frame_related_depth = local_points_list[window_index][0, frame_related]#  * all_scales[window_index]
                 depth_conf = depth_conf_list[window_index][0, frame_related]
-                frame_related_pose = camera_relative_poses[window_index][0, center_img_window_index, frame_related]
+                frame_related_pose = camera_relative_poses[window_index][0, center_img_window_index, frame_related].clone()
+                # frame_related_pose[:3, 3] *= all_scales[window_index]
             # if frame_related >= processing_window meaning we need to query the depth and pose from next processing window
             else:
-                frame_related_depth = local_points_list[window_index+1][0, frame_related-window_size]
+                frame_related_depth = local_points_list[window_index+1][0, frame_related-window_size]# * all_scales[window_index+1]
                 depth_conf = depth_conf_list[window_index+1][0, frame_related-window_size]
-                frame_related_pose = camera_relative_poses[window_index+1][0, center_img_window_index-window_size, frame_related-window_size]
+                frame_related_pose = camera_relative_poses[window_index+1][0, center_img_window_index-window_size, frame_related-window_size].clone()
+                # frame_related_pose[:3, 3] *= all_scales[window_index+1]
             
             # get the tracking results for this frame_related image
             tracks_y = torch.clip(coords[0, frame_related].round()[:, 1], min=0, max=h-1).long()
@@ -772,7 +794,8 @@ if __name__ == '__main__':
             keyframe_res_dict,
             loop_results,
             selected_idx,
-            window_size
+            window_size,
+            args.pgo_noise,
         )
         torch.cuda.empty_cache()
 
@@ -788,13 +811,38 @@ if __name__ == '__main__':
         imgs,
         args.save_path
     )  
-    del matching_dict, keyframe_res_dict
+    del keyframe_res_dict
     torch.cuda.empty_cache()
     rotation_estimator.BA_iteration(
         args.save_path,
+        save_dense=args.save_dense,
         imgs = imgs,
         shared_intrinsics=single_intrinsic
 
     )
-
+    # triangulate_res = []
+    # res_K = rotation_estimator.intrinsics
+    # w2c = rotation_estimator.extrinsic_estimated
+    # c2w = torch.inverse(w2c)
+    # res_K[:, 0]/= scale_w
+    # res_K[:, 1]/= scale_h
+    # for center_img in selected_idx:
+    #     window_index = max(0, (center_img-window_size)//window_size)
+    #     window_start = window_size*window_index
+    #     matching_res = ((matching_dict[center_img]['warp']+1)/2*torch.tensor([w-1, h-1])[None, None, None])[0]
+    #     window_end = window_start+matching_res.shape[0]
+        
+    #     triangulate_res.append(
+    #         triangulate_per_candidate(
+    #             matching_res[1:],
+    #             matching_dict[center_img]['conf'][0, 1:],
+    #             c2w[window_start],
+    #             c2w[window_start+1:window_end],
+    #             res_K[window_start],
+    #             res_K[window_start+1:window_end],
+    #             rotation_estimator.distorction_coeffs[0],
+    #             reproj_th=10
+    #         )
+    #     )
+        
     pass

@@ -1,3 +1,4 @@
+from torch._tensor import Tensor
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -16,12 +17,13 @@ from ..utils.geometry import se3_inverse, get_pixel, homogenize_points
 from .layers.transformer_head import TransformerDecoder, ContextOnlyTransformerDecoder
 from ..utils.geometry_moge_torch import recover_focal_shift
 
+from pi3.utils.device import to_cpu
 from .layers.matcher import _compute_match_embeddings_multiview, get_pos_emb_grid, _compute_head_preds, get_normalized_grid
 from .layers.dpt import DPTHead
 from .layers.fine_feature import FineFeatures
 from .layers.refiner import _interpolate_warp_and_confidence, Refiners
 
-
+from ..utils.overlap import select_keyframes, select_keyframes_append
 def freeze_all_params(modules):
     for module in modules:
         try:
@@ -60,7 +62,8 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
             fine_matching=False,
             fine_matching_ckpt=None,
             matching_coarse_downsample=4,
-            use_multimodal=True
+            use_multimodal=True,
+            train_all=False,
         ):
         super().__init__()
 
@@ -258,7 +261,8 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
                 coarse_ckpt = torch.load(coarse_matching_ckpt, weights_only=False)
                 self.match_head.load_state_dict(coarse_ckpt['match_head'])
                 self.match_decoder.load_state_dict(coarse_ckpt['match_decoder'])
-            freeze_all_params([self.encoder, self.decoder, self.point_decoder, self.point_head, self.camera_decoder,  self.conf_head, self.camera_head, self.register_token, self.metric_token, self.metric_head, self.conf_decoder, self.metric_decoder])
+            if not train_all:
+                freeze_all_params([self.encoder, self.decoder, self.point_decoder, self.point_head, self.camera_decoder,  self.conf_head, self.camera_head, self.register_token, self.metric_token, self.metric_head, self.conf_decoder, self.metric_decoder, self.match_decoder])
         self.fine_matching = fine_matching
         if fine_matching:
             self.refiner_features = FineFeatures(FineFeatures.Cfg())
@@ -269,7 +273,8 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
                 romav2_refiner_ckpt = torch.load(fine_matching_ckpt, weights_only=False)
                 self.refiner_features.load_state_dict(romav2_refiner_ckpt['refiner_features'])
                 self.refiners.load_state_dict(romav2_refiner_ckpt['refiners'])
-            freeze_all_params([self.encoder, self.decoder, self.point_decoder, self.point_head, self.camera_decoder,  self.conf_head, self.camera_head, self.register_token, self.match_decoder, self.match_head])
+            if not train_all:
+                freeze_all_params([self.encoder, self.decoder, self.point_decoder, self.point_head, self.camera_decoder,  self.conf_head, self.camera_head, self.register_token, self.metric_token, self.metric_head, self.conf_decoder, self.metric_decoder, self.match_head, ])
         if ckpt is not None:
             if ckpt.endswith('.safetensors'):
                 from safetensors.torch import load_file
@@ -407,7 +412,7 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
                 scale_factor = torch.tensor(
                     (W / self.anchor_width, H / self.anchor_height), device=device
                 )
-                refiner_features = self.refiner_features(imgs)
+                refiner_features = self.refiner_features(imgs.reshape(B*N, _, H, W))
                 for patch_size_str, refiner in self.refiners.items():
                     patch_size = int(patch_size_str)
                     
@@ -565,7 +570,19 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
         ret_conf = self.conf_decoder(hidden, xpos=pos)
 
         with torch.amp.autocast(device_type='cuda', enabled=False):
-            xy, z = self.point_head(ret_point[:, self.patch_start_idx:].float(), patch_h=patch_h, patch_w=patch_w)
+            if  N > 20:
+                xy_list = []
+                z_list = []
+                for i in range(0, N, 20):
+                    start = i
+                    end = min(i+ 20, N)
+                    xy, z = self.point_head(ret_point[start:end, self.patch_start_idx:].float(), patch_h=patch_h, patch_w=patch_w)
+                    xy_list.append(xy)
+                    z_list.append(z)
+                xy = torch.cat(xy_list, dim=0)
+                z = torch.cat(z_list, dim=0)
+            else:    
+                xy, z = self.point_head(ret_point[:, self.patch_start_idx:].float(), patch_h=patch_h, patch_w=patch_w)
             xy = xy.permute(0, 2, 3, 1).reshape(B, N, H, W, -1)
             z = z.permute(0, 2, 3, 1).reshape(B, N, H, W, -1)
 
@@ -593,10 +610,12 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
             intrinsic_normalized = get_intrinsic_normalized(local_points, masks=None)
             camera_poses_inv = se3_inverse(camera_poses)
             camera_relative_poses = camera_poses_inv[:, :, None, :, :] @ camera_poses[:, None, :, :, :]
-
-
+            intrinsics = intrinsic_normalized.clone()
+            intrinsics[:, :, 0] *= W
+            intrinsics[:, :, 1] *= H
         return dict(
             points=points,
+            intrinsics=intrinsics,
             intrinsic_normalized=intrinsic_normalized,
             camera_relative_poses=camera_relative_poses,
             local_points=local_points,
@@ -725,7 +744,10 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
         self,
         imgs,
         imgs_ori,
-        tracking_idx,
+        prev_selected_idx=[],
+        window_size=10,
+        min_overlap=0.25,
+        tracking_idx=None,
         depths=None,
         intrinsics=None,
         rays=None,
@@ -761,6 +783,24 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
         outputs = self.forward_head(hidden, pos, B, N, H, W, patch_h, patch_w)
         
 
+        if tracking_idx is None:
+            tracking_idx = select_keyframes_append(
+                N=N,
+                selected_list=prev_selected_idx,
+                extrinsics=outputs['camera_poses'][0].cpu().numpy(),
+                intrinsics=outputs['intrinsics'][0].cpu().numpy(),
+                depths=outputs['local_points'][0,...,2].cpu().numpy(),
+                depths_conf=outputs['conf'][0].sigmoid().cpu().numpy(),
+                n_target=20,          # 你想选出的帧数
+                min_overlap=min_overlap,      # 相邻帧至少 ?% 重叠
+                img_shape=(H, W), # 你的图像分辨率 (H, W)
+                max_depth=15.0        # 过滤过远/无效深度
+            )
+            if len(tracking_idx) < 2:
+                tracking_idx.append(window_size)
+        outputs['tracking_idx'] = tracking_idx
+        torch.cuda.empty_cache()
+        save_mem = True
         ## perform match embeddings
         with torch.autocast(device_type="cuda", enabled=False):
             hidden_match = self.match_decoder(hidden, xpos=pos)
@@ -772,24 +812,62 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
 
             hidden_tracking = hidden_match[:, tracking_idx].reshape(B*len(tracking_idx), patch_h, patch_w, -1)
 
-            hidden_expanded = hidden_match.expand(num_track, -1, -1, -1)
-            hidden_others = hidden_expanded[mask].view(num_track, N - 1, patch_h, patch_w, -1)
 
-            match_emb_AB = _compute_match_embeddings_multiview(
-                    f_A=hidden_tracking,
-                    f_B=hidden_others,
-                    pos_emb_grid=get_pos_emb_grid(B*num_track, patch_h, patch_w, self.scale, self.omega),
-                    temp=0.1,
-                    B=B*num_track,
-                    H_A=patch_h,
-                    W_A=patch_w,
-                    H_B=patch_h,
-                    W_B=patch_w,
-                    infer=True,
-                )
+            if save_mem:
+                match_emb_AB_list = []
+                for match_emb_idx in range(num_track):
+                    other_indices = [i for i in range(N) if i != tracking_idx[match_emb_idx]]
+                    match_emb_AB_list.append(to_cpu(_compute_match_embeddings_multiview(
+                        f_A=hidden_tracking[match_emb_idx:match_emb_idx+1],
+                        f_B=hidden_match[:, other_indices].view(B, N - 1, patch_h, patch_w, -1),
+                        pos_emb_grid=get_pos_emb_grid(B, patch_h, patch_w, self.scale, self.omega),
+                        temp=0.1,
+                        B=B,
+                        H_A=patch_h,
+                        W_A=patch_w,
+                        H_B=patch_h,
+                        W_B=patch_w,
+                        infer=True,
+                    )))
+                # match_emb_AB = torch.cat(match_emb_AB_list)
+                # del match_emb_AB_list
+                torch.cuda.empty_cache()
+            else:
+                hidden_expanded = hidden_match.expand(num_track, -1, -1, -1)
+                hidden_others = hidden_expanded[mask].view(num_track, N - 1, patch_h, patch_w, -1)
+
+                match_emb_AB = _compute_match_embeddings_multiview(
+                        f_A=hidden_tracking,
+                        f_B=hidden_others,
+                        pos_emb_grid=get_pos_emb_grid(B*num_track, patch_h, patch_w, self.scale, self.omega),
+                        temp=0.1,
+                        B=B*num_track,
+                        H_A=patch_h,
+                        W_A=patch_w,
+                        H_B=patch_h,
+                        W_B=patch_w,
+                        infer=True,
+                    )
 
             
-            warp_AB, confidence_AB =  _compute_head_preds(
+            if save_mem:
+                enc = encoder_output.view(B, N, patch_h, patch_w, -1)
+                head_preds_outputs = [
+                    _compute_head_preds(
+                        encoder_feat_A=enc[:, idx:idx+1].expand(-1, N-1, -1, -1, -1),
+                        match_emb_AB=match_emb_AB_list[i].cuda(),
+                        f_mv_A=hidden_match[:, idx:idx+1].view(B, 1, patch_h, patch_w, -1),
+                        head=self.match_head
+                    )
+                    for i, idx in enumerate(tracking_idx)
+                ]
+                warp_AB_list, confidence_AB_list = zip(*head_preds_outputs)
+                warp_AB = torch.cat(warp_AB_list)
+                confidence_AB = torch.cat(confidence_AB_list)
+                del enc, warp_AB_list, confidence_AB_list, head_preds_outputs
+                torch.cuda.empty_cache()
+            else:
+                warp_AB, confidence_AB = _compute_head_preds(
                     encoder_feat_A=encoder_output.view(
                         B, N, patch_h, patch_w, self.dec_embed_dim)[:, tracking_idx].view(
                             num_track, 1, patch_h, patch_w, self.dec_embed_dim).expand(
@@ -800,7 +878,7 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
                     img_B=None,
                     head=self.match_head,
                 )
-            del match_emb_AB
+                del match_emb_AB
             down_sampled_h, down_sampled_w = int(H/self.matching_coarse_downsample), int(W/self.matching_coarse_downsample)
             warp_AB = warp_AB.view(B*num_track, N-1, down_sampled_h, down_sampled_w, 2)
             confidence_AB = confidence_AB.view(B*num_track, N-1, down_sampled_h, down_sampled_w, 1)
@@ -822,7 +900,19 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
             )
 
             device = imgs.device
-            refiner_features = self.refiner_features(imgs_hig_res)
+            if save_mem:
+                refiner_features_list = []
+                for i in range(N):
+                    refiner_features_list.append(self.refiner_features(imgs_hig_res[i:i+1]))
+                keys = refiner_features_list[0].keys()
+
+                refiner_features = {
+                    k: torch.cat([d[k] for d in refiner_features_list], dim=0)  # -> (111, ...)
+                    for k in keys
+                }
+                del refiner_features_list
+            else:
+                refiner_features = self.refiner_features(imgs_hig_res)
             for patch_size_str, refiner in self.refiners.items():
                 patch_size = int(patch_size_str)
                 
@@ -847,17 +937,34 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
                 conf_AB_list = []
                 for track_idx in range(num_track):
                     other_indices = [i for i in range(N) if i != tracking_idx[track_idx]]
-                    refiner_output_AB = refiner(
-                        f_A=f_patch_tracking[track_idx:track_idx+1], # (B, H_patch, W_patch, C_patch)
-                        f_B=f_patch[:, other_indices], # (B, N-1, H_patch, W_patch, C_patch))
-                        prev_warp=warp_AB[track_idx:track_idx+1], # (B, N-1)
-                        prev_confidence=confidence_AB[track_idx:track_idx+1],
-                        scale_factor=scale_factor,
-                    )
+                    with torch.no_grad():
+                        if save_mem:
+                            refiner_output_AB_list = [
+                                refiner(
+                                    f_A=f_patch_tracking[track_idx:track_idx+1], # (B, H_patch, W_patch, C_patch)
+                                    f_B=f_patch[:, other_indices[i]:other_indices[i]+1], # (B, N-1, H_patch, W_patch, C_patch))
+                                    prev_warp=warp_AB[track_idx:track_idx+1, i:i+1], # (B, N-1)
+                                    prev_confidence=confidence_AB[track_idx:track_idx+1, i:i+1],
+                                    scale_factor=scale_factor,
+                                ) for i in range(N-1)
+                            ]
+                            refiner_output_AB_keys = ['warp', 'confidence']
+                            warp_AB_list.append(torch.cat([d['warp'] for d in refiner_output_AB_list], dim=1))
+                            conf_AB_list.append(torch.cat([d['confidence'][..., 0:1] for d in refiner_output_AB_list], dim=1))
+                            del refiner_output_AB_list
+                            pass
+                        else:
+                            refiner_output_AB = refiner(
+                                f_A=f_patch_tracking[track_idx:track_idx+1], # (B, H_patch, W_patch, C_patch)
+                                f_B=f_patch[:, other_indices], # (B, N-1, H_patch, W_patch, C_patch))
+                                prev_warp=warp_AB[track_idx:track_idx+1], # (B, N-1)
+                                prev_confidence=confidence_AB[track_idx:track_idx+1],
+                                scale_factor=scale_factor,
+                            )
 
-                    warp_AB_list.append(refiner_output_AB['warp'])
-                    conf_AB_list.append(refiner_output_AB['confidence'][..., 0:1])
-                    del refiner_output_AB
+                            warp_AB_list.append(refiner_output_AB['warp'])
+                            conf_AB_list.append(refiner_output_AB['confidence'][..., 0:1])
+                            del refiner_output_AB
                 warp_AB = torch.cat(warp_AB_list)
                 confidence_AB = torch.cat(conf_AB_list)
                 del warp_AB_list, conf_AB_list

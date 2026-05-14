@@ -6,7 +6,9 @@ train:
   sampler_seed: 37 # this seed is for data sampling while the dataset seed are for data processing. this seed determine the order of data loading.
   aug_seed: 666
 
-  dataset: " 60000 @ Vggt_BaseDataset(dataset_label='DL3DV', annotation_location='dl3dv_annotations', dset='1K', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=512, common_config=common_config, aug_seed=aug_seed)"
+  dataset: " 42000 @ Vggt_BaseDataset(dataset_label='matrix_aerial', annotation_location='matrixcity_annotations', dset='aerial', depth_scale=10000.0, depth_valid_threshold=20, min_percentile=-1, max_percentile=99, top_k=24, common_config=common_config, aug_seed=aug_seed) \
+          + 42000 @ Vggt_BaseDataset(dataset_label='matrix_street', annotation_location='matrixcity_annotations', dset='street', depth_scale=10000.0, depth_valid_threshold=6, min_percentile=-1, max_percentile=99, top_k=24, common_config=common_config, aug_seed=aug_seed) \
+           + 42000 @ Vggt_BaseDataset(dataset_label='omniworld', annotation_location='omniworld_annotations', dset='', depth_scale=500.0, depth_valid_threshold=100, min_percentile=-1, max_percentile=99, top_k=256, common_config=common_config, aug_seed=aug_seed)"
   #total: 7501220
 
   # dataset: " 284830 @ Vggt_BaseDataset(dataset_label='DL3DV', annotation_location='dl3dv_annotations', dset='1K', depth_scale=None, depth_valid_threshold=1e9, min_percentile=-1, max_percentile=98, top_k=64, common_config=common_config, aug_seed=aug_seed) \

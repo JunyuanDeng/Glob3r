@@ -649,14 +649,22 @@ def eval_pose_acc(gt_poses, pred_poses, save_dir=None):
 if __name__ == "__main__":
     import torch
 
+    # pix_vggt_10windows_0.2op_1024pts_0.01tf_0.2lp
+    # pix_dynamic_20windows_0.2op_1024pts_0.3tf_0.2lp
+    # pix_romafast_10windows_0.2op_1024pts_0.3tf_0.2lp
 
-    gt_pose_base_dir = "/mnt/bt/dengjunyuan/datasets/tanks_and_temples/extrinsics"
-    aligned_pose_base_dir = "/mnt/bt/dengjunyuan/experiments/pi3x_roma_newlp_10window1an/tnt"
+    gt_pose_base_dir = "/mnt/bt/dengjunyuan/datasets/eth3d"
+    # aligned_pose_base_dir = "/mnt/bt/dengjunyuan/experiments/pix_dynamic_20windows_0.2op_1024pts_0.3tf_0.2lp_coarse/eth3d"
+    # aligned_pose_base_dir = "/mnt/bt/dengjunyuan/Programmes/amb3r/outputs/eth3d"
+    aligned_pose_base_dir = "/mnt/bt/dengjunyuan/datasets/eth3d/glomap_res_ourgraph10/radial"
 
     for scene in os.listdir(aligned_pose_base_dir):
         gt_pose_dir = os.path.join(gt_pose_base_dir, scene, "gt.txt")
-        aligned_pose_dir = os.path.join(aligned_pose_base_dir, scene, "poses_final.txt")
+        aligned_pose_dir = os.path.join(aligned_pose_base_dir, scene, "gt.txt")
         if not (os.path.exists(gt_pose_dir)  and os.path.exists(aligned_pose_dir)):
+            print(f"{scene} does not exist")
+            # print("(os.path.exists(gt_pose_dir)", (os.path.exists(gt_pose_dir)))
+            # print("(os.path.exists(aligned_pose_dir)", (os.path.exists(aligned_pose_dir)))
             continue
         gt_poses = load_kitti_poses(gt_pose_dir)
         aligned_poses = load_kitti_poses(aligned_pose_dir)
@@ -678,6 +686,7 @@ if __name__ == "__main__":
         auc15, _ = calculate_auc_np(r_error, t_error, max_threshold=15)
         auc10, _ = calculate_auc_np(r_error, t_error, max_threshold=10)
         auc5, _ = calculate_auc_np(r_error, t_error, max_threshold=5)
+        auc3, _ = calculate_auc_np(r_error, t_error, max_threshold=5)
         auc2, _ = calculate_auc_np(r_error, t_error, max_threshold=2)
         auc1, _ = calculate_auc_np(r_error, t_error, max_threshold=1)
 
@@ -696,14 +705,16 @@ if __name__ == "__main__":
         t_rta_1 = (t_error < 1).mean().item()
 
         ret_dict = {
+            # "len": len(gt_poses),
             # "r_error": r_error.tolist(),
             # "t_error": t_error.tolist(),
             # "auc30": auc30,
             # "auc15": auc15,
             # "auc10": auc10,
             # "auc5": auc5,
+            # "auc3": auc3,
             # "auc2": auc2,
-            # "auc1": auc1,
+            "auc1": auc1,
             # "r_rra_30": r_rra_30,
             # "r_rra_15": r_rra_15,
             # "r_rra_10": r_rra_10,
@@ -717,4 +728,7 @@ if __name__ == "__main__":
             "t_rra_2": t_rta_2,
             "t_rra_1": t_rta_1,
         }
-        print(scene, ret_dict)
+        # print(scene, ret_dict)
+        ret_dict_fmt = {k: (f"{v:.4f}" if isinstance(v, (int, float)) else v)
+                        for k, v in ret_dict.items()}
+        print(scene, ret_dict_fmt)

@@ -36,13 +36,25 @@ echo “Total GPU Nums:${NUM_PROCESS}”
 #     name=pi3_geo_matching_refinev2\
 #     train.max_img_per_gpu=24
 
+# accelerate launch --config_file configs/accelerate/ddp.yaml \
+#     --num_processes 32 \
+#     --num_machines 4 \
+#     --machine_rank=$RANK \
+#     --main_process_ip=$MASTER_ADDR \
+#     --main_process_port=$MASTER_PORT \
+#     scripts/train_pi3.py \
+#     train=train_pi3x_matching_coarse \
+#     name=pi3x_matching_coarse_v2 \
+#     train.max_img_per_gpu=24
+
+
 accelerate launch --config_file configs/accelerate/ddp.yaml \
-    --num_processes 32 \
-    --num_machines 4 \
+    --num_processes 16 \
+    --num_machines 2 \
     --machine_rank=$RANK \
     --main_process_ip=$MASTER_ADDR \
     --main_process_port=$MASTER_PORT \
     scripts/train_pi3.py \
-    train=train_pi3x_matching_coarse \
-    name=pi3x_matching_coarse_v2 \
+    train=train_pi3x_matching_refine \
+    name=pi3x_matching_refine_v2 \
     train.max_img_per_gpu=24

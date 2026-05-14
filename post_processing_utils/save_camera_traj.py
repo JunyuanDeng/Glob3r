@@ -111,3 +111,45 @@ def save_kitti_poses(poses_4x4: torch.Tensor, path: str, w2c=True):
         for i in range(poses_flat.shape[0]):
             line = ' '.join(f'{v:.12e}' for v in poses_flat[i])
             f.write(line + '\n')
+
+
+
+
+from scipy.spatial.transform import Rotation as R
+
+def save_tum_txt(extrinsic_estimated, timestamps, out_txt, invert_pose=False):
+    """
+    extrinsic_estimated: torch.Tensor/np.ndarray, shape (N,4,4)
+    timestamps: list/np.ndarray/torch.Tensor, length N
+    out_txt: output .txt/.tum path
+    invert_pose: 如果你的pose是 T_c_w 而你要写成 T_w_c，则设 True
+    """
+    if isinstance(extrinsic_estimated, torch.Tensor):
+        poses = extrinsic_estimated.detach().cpu().numpy()
+    else:
+        poses = np.asarray(extrinsic_estimated)
+
+    if isinstance(timestamps, torch.Tensor):
+        ts = timestamps.detach().cpu().numpy()
+    else:
+        ts = np.asarray(timestamps)
+
+    assert poses.ndim == 3 and poses.shape[1:] == (4, 4)
+    assert len(ts) == poses.shape[0]
+
+    with open(out_txt, "w", encoding="utf-8") as f:
+        for i in range(poses.shape[0]):
+            pose = poses[i].astype(np.float64)
+
+            if invert_pose:
+                pose = np.linalg.inv(pose)
+
+            t = pose[:3, 3]
+            R_wc = pose[:3, :3]
+
+            qx, qy, qz, qw = R.from_matrix(R_wc).as_quat()  # (x,y,z,w)
+
+            # 时间戳写成 float；格式化可按需调整
+            timestamp = float(ts[i])
+            line = f"{timestamp:.6f} {t[0]:.9f} {t[1]:.9f} {t[2]:.9f} {qx:.9f} {qy:.9f} {qz:.9f} {qw:.9f}\n"
+            f.write(line)

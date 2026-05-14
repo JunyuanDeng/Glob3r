@@ -3,7 +3,7 @@
 trainer: trainers.pi3_trainer.Pi3Trainer
 
 train:
-  image_num_range: [2, 24]     # hres
+  num_epoch: 40   # hres
   max_img_per_gpu: 24             # hres
 
   # dynamic resolution and 
@@ -17,7 +17,7 @@ train:
     lr: 1e-4
 
 model:
-  ckpt: /mnt/bt/dengjunyuan/weight/pi3X/model.safetensors
+  ckpt: /mnt/bt/dengjunyuan/Programmes/Pi3X/outputs/pi3x_matching_refine/ckpts/best_model/pytorch_model.bin
   coarse_matching: True
   coarse_matching_ckpt: /mnt/bt/dengjunyuan/Programmes/Pi3X/ckpts/pi3_coarse_matcher.pth
   fine_matching: False

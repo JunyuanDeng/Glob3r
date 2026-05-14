@@ -42,6 +42,7 @@ class LoopDetector:
         self.image_paths = None
         self.descriptors = None
         self.loop_closures = None
+        self.similarities = None
     
     def _input_transform(self, image_size=None):
         """Create image transformation function"""
@@ -199,6 +200,21 @@ class LoopDetector:
     def _ensure_decending_order(self, tuples_list):
         return [(max(a, b), min(a, b), score) for a, b, score in tuples_list]
     
+    def find_loop_closures_single(self, frame_idx, num_find=10):
+        """Find loop closures"""
+        if self.descriptors is None:
+            self.extract_descriptors()
+        if self.similarities is None:
+            import faiss
+            
+            embed_size = self.descriptors.shape[1]
+            faiss_index = faiss.IndexFlatIP(embed_size)
+            
+            normalized_descriptors = self.descriptors.numpy()
+            faiss_index.add(normalized_descriptors)
+            
+            self.similarities, self.indices = faiss_index.search(normalized_descriptors, num_find + 1)  # +1 because self is most similar
+        return self.similarities[frame_idx], self.indices[frame_idx]
     def find_loop_closures(self):
         """Find loop closures"""
         if self.descriptors is None:
@@ -236,7 +252,42 @@ class LoopDetector:
         self.loop_closures = self._ensure_decending_order(loop_closures)
         return self.loop_closures
 
+    def find_loop_closures_sfm(self):
+        """Find loop closures"""
+        if self.descriptors is None:
+            self.extract_descriptors()
+            
+        import faiss
+        
+        embed_size = self.descriptors.shape[1]
+        faiss_index = faiss.IndexFlatIP(embed_size)
+        
+        normalized_descriptors = self.descriptors.numpy()
+        faiss_index.add(normalized_descriptors)
+        
+        similarities, indices = faiss_index.search(normalized_descriptors, self.top_k + 1)  # +1 because self is most similar
+        
+        loop_closures = []
+        for i in range(len(self.descriptors)):
+            # Skip first result (self)
+            for j in range(1, self.top_k + 1):
+                neighbor_idx = indices[i, j]
+                similarity = similarities[i, j]
 
+                if similarity > self.similarity_threshold:
+                    if i < neighbor_idx:
+                        loop_closures.append((i, neighbor_idx, similarity))
+                    else:
+                        loop_closures.append((neighbor_idx, i, similarity))
+
+        loop_closures = list(set(loop_closures))
+        loop_closures.sort(key=lambda x: x[2], reverse=True)
+        
+        if self.use_nms and self.nms_threshold > 0:
+            loop_closures = self._apply_nms_filter(loop_closures, self.nms_threshold)
+        
+        self.loop_closures = self._ensure_decending_order(loop_closures)
+        return self.loop_closures
     def save_results(self):
         """Save loop detection results to file"""
         if self.loop_closures is None:

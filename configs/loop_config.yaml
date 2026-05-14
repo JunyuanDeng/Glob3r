@@ -4,8 +4,8 @@ Weights:
   Pi3: './weights/Pi3/model.safetensors'
   Map:  './weights/map_anything'
   DBoW: './weights/ORBvoc.txt'
-  SALAD: '/mnt/bt/dengjunyuan/weight/dino_salad.ckpt'
-  DNIO: '/mnt/bt/dengjunyuan/weight/dinov2_vitb14_pretrain.pth'
+  SALAD: '/home/worker-algo/dengjunyuan/Weight/dino_salad.ckpt'
+  DNIO: '/home/worker-algo/dengjunyuan/Weight/dinov2_vitb14_pretrain.pth'
 
 Model:
   chunk_size: 60

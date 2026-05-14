@@ -8,7 +8,7 @@ import torch
 from torch import nn
 import networkx as nx
 from post_processing_utils.tree import BFS
-from pi3.utils.geometry import homogenize_points
+from pi3.utils.geometry import homogenize_points, depth_edge
 from dataset_vggt.util import closed_form_inverse_se3
 from instantsfm.scene.defs import Ids2PairId, ViewGraph, PairId2Ids
 from instantsfm.utils.l1_solver import L1Solver
@@ -30,11 +30,12 @@ import open3d as o3d
 import gtsam
 from gtsam import symbol
 import os
+import time
 
 config = Config('colmap')
 EPSILON = 1e-10
 config.INLIER_THRESHOLD_OPTIONS['max_angle_error'] = 5.0
-config.GLOBAL_POSITIONER_OPTIONS['max_num_iterations'] = 300
+# config.GLOBAL_POSITIONER_OPTIONS['max_num_iterations'] = 300
 
 # functions that reproject points from cameras to images, each function is based on a different camera model
 @map_transform
@@ -136,19 +137,25 @@ class PostOptimization:
 
             # apply the averaging results
             relative_pose = scale_per_center_image_dict[current_parent]['relative_pose'][current].clone()
-            frame_related_mask = scale_per_center_image_dict[current_parent]['depth_conf'][current].clone()
+            # frame_related_mask = scale_per_center_image_dict[current_parent]['depth_conf'][current_parent].clone()
             relative_pose[:3, 3] *= (pose_scale_within_window*global_scale)
             if transpose_pose_signal:
                 frame_related_depth = scale_per_center_image_dict[current_parent]['depth_related'][current_parent].clone()
                 cam2world_dict[current_parent] = cam2world_dict[current] @ closed_form_inverse_se3(relative_pose[None]).squeeze()
                 pointclouds_dict[current_parent] = frame_related_depth * depth_scale_within_window * global_scale
-                mask_dict[current_parent] = frame_related_mask
+                mask_dict[current_parent] = scale_per_center_image_dict[current_parent]['depth_conf'][current_parent].clone()
             else:
                 frame_related_depth = scale_per_center_image_dict[current_parent]['depth_related'][current].clone()
                 cam2world_dict[current] = cam2world_dict[current_parent] @ relative_pose
                 pointclouds_dict[current] = frame_related_depth * depth_scale_within_window * global_scale
-                mask_dict[current] = frame_related_mask
+                mask_dict[current] = scale_per_center_image_dict[current_parent]['depth_conf'][current].clone()
 
+        # failed_index = []
+        # for i in range(N):
+        #     if i not in cam2world_dict:
+        #         failed_index.append(i)
+        # print(f'failed index: {failed_index}')
+        # print(f'selected_idx: {selected_idx}')
         self.c2w_pose = torch.stack([cam2world_dict[i] for i in range(N)])
         self.point_clouds_local = torch.stack([pointclouds_dict[i] for i in range(N)])
         self.NormalizeReconstruction_init()
@@ -156,6 +163,7 @@ class PostOptimization:
 
         self.point_clouds_global = torch.einsum('nij, nhwj -> nhwi', self.c2w_pose, homogenize_points(self.point_clouds_local))[..., :3]
         self.point_masks = torch.sigmoid(torch.stack([mask_dict[i] for i in range(N)]).squeeze()) > 0.1
+        self.point_conf = torch.sigmoid(torch.stack([mask_dict[i] for i in range(N)]).squeeze())
         
         # the estimation may not be SO(3), we project it to SO(3) using float64
         self.rotation_estimated = self.w2c_pose[:, :3, :3].to(torch.float64)
@@ -388,6 +396,7 @@ class PostOptimization:
         ROTATION_ESTIMATOR_OPTIONS=config.ROTATION_ESTIMATOR_OPTIONS,
         L1_SOLVER_OPTIONS=config.L1_SOLVER_OPTIONS,
     ):
+        self.selected_idx = selected_idx
         self.scale_per_center_image_dict = scale_per_center_image_dict
 
         # we first initialize the pose from the maximum spanning tree
@@ -908,6 +917,7 @@ class PostOptimization:
             loop_results_idx,
             selected_idx,
             window_size,
+            pgo_noise,
         ):
         self.coarse_loop_estimation(
             matching_dict,
@@ -923,7 +933,8 @@ class PostOptimization:
         #     tracking_conf_thres
         # )
         loop_res = self.coarse_loop_optim(
-            selected_idx
+            selected_idx,
+            pgo_noise=pgo_noise
         )
 
         poses_list = []
@@ -1067,6 +1078,7 @@ class PostOptimization:
             self,
             selected_idx,
             keyframe_scale_optim=False,
+            pgo_noise=0.1,
             ):
 
         graph = gtsam.NonlinearFactorGraph()
@@ -1118,9 +1130,9 @@ class PostOptimization:
             Zij = make_sim3(R_rel, t_rel, 1.0)
             graph.add(gtsam.BetweenFactorSimilarity3(symbol('x', i), symbol('x', i+1), Zij, noise7))
         # 噪声模型 (Rot, Trans, Scale)
-        sig_rot = 0.5
-        sig_trans = 0.5
-        sig_scale = 0.5
+        sig_rot = pgo_noise
+        sig_trans = pgo_noise
+        sig_scale = pgo_noise
         noise7 = gtsam.noiseModel.Diagonal.Sigmas(
             np.array([sig_rot, sig_rot, sig_rot,
                     sig_trans, sig_trans, sig_trans,
@@ -1249,7 +1261,8 @@ class PostOptimization:
                 # camera_params = torch.cat([ext, intrin], dim=-1)
                 points_3d = self.points_3d
                 points_proj = cost_fn(points_3d[point_indices], ext, intrin, camera_pps[camera_indices])
-                return points_proj
+                reproj_loss = points_proj - points_2d
+                return points_proj, reproj_loss
 
         extrinsics_list = []
         intrinsics_list = []
@@ -1321,6 +1334,8 @@ class PostOptimization:
         loss_history = []
         progress_bar = tqdm.trange(BUNDLE_ADJUSTER_OPTIONS['max_num_iterations'])
         torch.cuda.empty_cache()
+        
+        time_start = time.time()
         for _ in progress_bar:
             loss = optimizer.step(input)
             loss_history.append(loss.item())
@@ -1333,6 +1348,9 @@ class PostOptimization:
                 if loss_history[-1] == loss_history[-2]: # no improvement likely because linear solver failed
                     break
             progress_bar.set_postfix({"loss": loss.item()/len(camera_indices)})
+            time_elapse = time.time()- time_start
+            # if time_elapse > 300:
+            #     break
 
             
         progress_bar.close()
@@ -1340,16 +1358,20 @@ class PostOptimization:
 
         if return_reproj_res:
             self.reproj = {}
-            reproj_res = model.reproj_result(**input)
+            reproj_res, reproj_loss = model.reproj_result(**input)
+            self.reproj_res = reproj_res
+            self.reproj_loss = reproj_loss
             for camera_idx in range(self.N):
                 reproj_index = camera_indices == camera_idx
                 reproj_points_idx =  point_indices[reproj_index]
-                reproj_points_world = points_3d[reproj_points_idx]
+                reproj_loss_i = torch.max(reproj_loss.abs(), dim=1)[0][reproj_index]
+                reproj_mask = reproj_loss_i<1
+                reproj_points_world = points_3d[reproj_points_idx][reproj_mask]
                 reproj_points_local = torch.einsum('ij, nj -> ni', self.extrinsic_estimated[camera_idx].cuda(), homogenize_points(reproj_points_world))[..., :3]
 
                 self.reproj[camera_idx] = {
                         "3d_points": reproj_points_local,
-                        "2d_points": reproj_res[reproj_index],
+                        "2d_points": reproj_res[reproj_index][reproj_mask],
                     }
             pass
 
@@ -1391,9 +1413,41 @@ class PostOptimization:
 
         pass
 
+    def get_scale_ransac(self, X, Y, iterations=100, threshold=0.05):
+        """
+        X, Y: 一维 Tensor (N,)
+        """
+        best_scale = 1.0
+        max_inliers = 0
+        
+        n = X.shape[0]
+        if n < 2: return (X @ Y) / (X @ X + 1e-12)
+
+        for _ in range(iterations):
+            # 1. 随机选一个点计算 scale
+            idx = torch.randint(0, n, (1,))
+            s = Y[idx] / (X[idx] + 1e-12)
+            
+            # 2. 计算残差
+            residuals = (s * X - Y).abs()
+            
+            # 3. 统计内点 (Inliers)
+            inliers = residuals < threshold
+            num_inliers = inliers.sum()
+            
+            # 4. 更新最优模型
+            if num_inliers > max_inliers:
+                max_inliers = num_inliers
+                # 用所有内点重新计算最小二乘 (Refinement)
+                X_in = X[inliers]
+                Y_in = Y[inliers]
+                best_scale = (X_in @ Y_in) / (X_in @ X_in + 1e-12)
+                
+        return best_scale
+
     def recompute_depth_scales(self):
         self.scale = []
-        grid = torch.zeros((410, 294, 518, 3), dtype=self.point_clouds_local.dtype, device=self.point_clouds_local.device)
+        grid = torch.zeros((self.N, self.h, self.w, 3), dtype=self.point_clouds_local.dtype, device=self.point_clouds_local.device)
         for cam_idx in range(self.N):
             points = self.reproj[cam_idx]["3d_points"].cpu().to(torch.float32)
             pixels = self.reproj[cam_idx]["2d_points"].cpu()
@@ -1405,37 +1459,44 @@ class PostOptimization:
             grid[cam_idx, cols, rows] = points
 
             point_origin = point_origin[cols, rows]
-            X = point_origin.reshape(-1)
-            Y = points.reshape(-1)
+            X = point_origin[..., -1].reshape(-1)
+            Y = points[..., -1].reshape(-1)
 
-            self.scale.append(((X @ Y) / (X @ X + 1e-12)).item())
+            self.scale.append(self.get_scale_ransac(X, Y).item())
         self.scale = torch.tensor(self.scale)
 
-    def BA_iteration(self, save_path=None, imgs=None, shared_intrinsics=False,):
+    def BA_iteration(self, save_path=None, save_dense=False, imgs=None, shared_intrinsics=False,):
+        save_dense = save_dense
+        config.INLIER_THRESHOLD_OPTIONS['max_reprojection_error'] = 0.001
         if not hasattr(self, 'distortion_coeffs'):
             self.distorction_coeffs = torch.zeros(self.N, 1)
         for iter in range(3):
             self.BA(return_reproj_res=(iter==2), shared_intrinsics=shared_intrinsics)
-            self.FilterTracksByReprojectionNormalized(max_reprojection_error=config.INLIER_THRESHOLD_OPTIONS['max_reprojection_error'] * max(1, 3 - iter))
+            self.FilterTracksByReprojectionNormalized(max_reprojection_error=config.INLIER_THRESHOLD_OPTIONS['max_reprojection_error'] * max(1, 10*(3 - iter)))
+        # self.BA(return_reproj_res=(iter==2), shared_intrinsics=shared_intrinsics)
         
-        save_dense = False
         if save_path is not None:
             if save_dense:
                 self.recompute_depth_scales()
-                self.point_clouds_local_refine = self.scale[..., None, None, None] * self.point_clouds_local
-                self.c2w_estimated = closed_form_inverse_se3(self.extrinsic_estimated).to(torch.float32)
+                depth = self.point_clouds_local[self.selected_idx][..., 2:3]  # (N, H, W, 1)
+                non_edge = ~depth_edge(depth, rtol=0.03)
+                depth_scaled = depth * self.scale[self.selected_idx][..., None, None, None]  # (N, H, W, 1)
+                self.point_clouds_local_refine = self._project_depth_to_3d(depth_scaled, self.intrinsics[self.selected_idx], self.distorction_coeffs[self.selected_idx], self.scale_h, self.scale_w).to(torch.float32)
+                # self.point_clouds_local_refine = self.scale[self.selected_idx][..., None, None, None] * self.point_clouds_local[self.selected_idx]
+                self.c2w_estimated = closed_form_inverse_se3(self.extrinsic_estimated[self.selected_idx]).to(torch.float32)
                 self.point_clouds_global_refine = torch.einsum('nij, nhwj -> nhwi', self.c2w_estimated, homogenize_points(self.point_clouds_local_refine))[..., :3]
                 import os
                 from plyfile import PlyData, PlyElement
                 os.makedirs(save_path, exist_ok=True)
                 points_np = self.point_clouds_global_refine.reshape(-1, 3).detach().cpu().numpy().astype(np.float32)
-                rgbs_np = imgs.permute(0, 2, 3, 1).reshape(-1, 3).detach().cpu().numpy().astype(np.float32)
-                points_mask = self.point_masks.reshape(-1).detach().cpu().numpy()
+                rgbs_np = imgs[self.selected_idx].permute(0, 2, 3, 1).reshape(-1, 3).detach().cpu().numpy().astype(np.float32)
+                # points_mask = self.point_masks[self.selected_idx].reshape(-1).detach().cpu().numpy()
+                points_mask = np.logical_and(self.point_conf[self.selected_idx].reshape(-1).detach().cpu().numpy()>0.2, non_edge.reshape(-1).cpu().numpy())
                 points_np = points_np[points_mask]
                 rgbs_np = rgbs_np[points_mask]
                 rgbs_np = np.clip(rgbs_np * 255.0, 0, 255).astype(np.uint8)
                 N = points_np.shape[0]
-                idx = np.random.choice(N, size=max(1, N // 10), replace=False)
+                idx = np.random.choice(N, size=max(1, N // 1), replace=False)
 
                 points_np_ds = points_np[idx]
                 rgbs_np_ds   = rgbs_np[idx]
@@ -1457,7 +1518,7 @@ class PostOptimization:
                 vertex['green'] = rgbs_np_ds[:, 1]
                 vertex['blue'] = rgbs_np_ds[:, 2]
                 ply_el = PlyElement.describe(vertex, 'vertex')
-                PlyData([ply_el], text=False).write(os.path.join(save_path, 'points.ply'))  # text=True 为 ASCII，False 为 binary
+                PlyData([ply_el], text=False).write(os.path.join(save_path, 'points_dense.ply'))  # text=True 为 ASCII，False 为 binary
                 save_kitti_poses(self.extrinsic_estimated, os.path.join(save_path, "poses_final.txt"), w2c=True)
             else:
                 import os
@@ -1547,3 +1608,55 @@ class PostOptimization:
 
         print(f'Filtered {len(self.invalid_ray)} invalid ray and {len(self.invalid_points)} invalid points by reprojection error')
         return counter
+
+    def _project_depth_to_3d(self, depth, intrinsics, distortion_coeffs, scale_h, scale_w, scale_factor=1.0):
+        """
+        将深度图投影到相机坐标系 3D 点
+        
+        Args:
+            depth: (N, H, W, 1) 缩放后的深度
+            intrinsics: (N, 3, 3) 内参矩阵
+            distortion_coeffs: (N, 1) [k1] 径向畸变系数
+            scale_factor: 额外放大倍数
+        
+        Returns:
+            points_3d: (N, H, W, 3) 相机坐标系下的 3D 点 [x, y, z]
+        """
+        N, H, W, _ = depth.shape
+        device = depth.device
+        
+        # 创建网格坐标
+        y_grid, x_grid = torch.meshgrid(
+            torch.arange(H, device=device, dtype=torch.float64),
+            torch.arange(W, device=device, dtype=torch.float64),
+            indexing='ij'
+        )  # (H, W)
+        
+        # 提取内参
+        fx = intrinsics[:, 0, 0].view(N, 1, 1)/scale_w  # (N, 1, 1, 1)
+        fy = intrinsics[:, 1, 1].view(N, 1, 1)/scale_h 
+        cx = intrinsics[:, 0, 2].view(N, 1, 1)/scale_w 
+        cy = intrinsics[:, 1, 2].view(N, 1, 1)/scale_h 
+        
+        # 像素坐标 → 归一化坐标
+        x_norm = (x_grid - cx) / fx  # (N, H, W)
+        y_norm = (y_grid - cy) / fy
+        
+        # 径向畸变
+        r2 = x_norm ** 2 + y_norm ** 2
+        r4 = r2 ** 2
+        k1 = distortion_coeffs[:, 0].view(N, 1, 1)
+
+        
+        distortion_factor = 1.0 + k1 * r2 
+        
+        # 归一化坐标应用畸变
+        x_norm_distorted = x_norm * distortion_factor
+        y_norm_distorted = y_norm * distortion_factor
+        
+        # 乘以深度得到相机坐标系 3D 点
+        x_cam = depth.squeeze(-1) * x_norm_distorted * scale_factor
+        y_cam = depth.squeeze(-1) * y_norm_distorted * scale_factor
+        z_cam = depth.squeeze(-1) * scale_factor
+        
+        return torch.stack([x_cam, y_cam, z_cam], dim=-1)  # (N, H, W, 3)

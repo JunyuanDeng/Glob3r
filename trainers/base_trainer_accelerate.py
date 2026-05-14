@@ -51,7 +51,7 @@ from accelerate.utils import (
 )
 import numpy as np
 from dataset_vggt.misc import merge_dicts
-
+torch.autograd.set_detect_anomaly(True)
 class BaseTrainer:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -344,11 +344,14 @@ class BaseTrainer:
         )):
             if it >= self.iters_per_epoch * self.accelerator.gradient_accumulation_steps:
                 break
-
+            try:
+                batch = merge_dicts(batch)
+            except:
+                print(batch)
+                continue
             with self.accelerator.accumulate(self.model):
                 # Perform the forward using the accerlate
                 # batch = move_to_device(batch, device=self.accelerator.device)
-                batch = merge_dicts(batch)
                 with self.accelerator.autocast():
                     forward_output = self.forward_batch(batch, mode='train')
                 batch_output = self.calculate_loss(forward_output, batch, mode='train')

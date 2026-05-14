@@ -4,14 +4,15 @@ import torch.nn as nn
 from typing import *
 import math
 
-from ..utils.geometry import homogenize_points, se3_inverse, depth_edge
+from ..utils.geometry import homogenize_points, se3_inverse, depth_edge, get_pixel
 from ..utils.alignment import align_points_scale
 
 from datasets import __HIGH_QUALITY_DATASETS__, __MIDDLE_QUALITY_DATASETS__
-
+__METRIC_DATASETS__ = ['GTASfm', 'ArkitScenes', 'WildRGBD', 'ScanNet', 'Scannetpp', 'Taskonomy', 'Hypersim', 'TartanAir', 'Habitat', 'replica', 'MatrixCity', 'DeepMVS', 'Spring', 'BlinkVision', 'omniworld', 'MidAir', 'Unreal4k', 'ParallelDomain4D', 'ase', 'Vkitti', 'Waymo', 'ArkitScenesHigh']
 # ---------------------------------------------------------------------------
 # Some functions from MoGe
 # ---------------------------------------------------------------------------
+
 
 def weighted_mean(x: torch.Tensor, w: torch.Tensor = None, dim: Union[int, torch.Size] = None, keepdim: bool = False, eps: float = 1e-7) -> torch.Tensor:
     if w is None:
@@ -34,28 +35,11 @@ def angle_diff_vec3(v1: torch.Tensor, v2: torch.Tensor, eps: float = 1e-12):
 # ---------------------------------------------------------------------------
 
 class PointLoss(nn.Module):
-    def __init__(self, local_align_res=4096, train_conf=False, expected_dist_thresh=0.02):
+    def __init__(self, local_align_res=4096):
         super().__init__()
         self.local_align_res = local_align_res
         self.criteria_local = nn.L1Loss(reduction='none')
-
-        self.train_conf = train_conf
-        if self.train_conf:
-            self.prepare_segformer()
-            self.conf_loss_fn = torch.nn.BCEWithLogitsLoss()
-            self.expected_dist_thresh = expected_dist_thresh
-
-    def prepare_segformer(self):
-        from pi3.models.segformer.model import EncoderDecoder
-        self.segformer = EncoderDecoder()
-        self.segformer.load_state_dict(torch.load('ckpts/segformer.b0.512x512.ade.160k.pth.bin', map_location=torch.device('cpu'), weights_only=False)['state_dict'])
-        self.segformer = self.segformer.cuda()
-
-    def predict_sky_mask(self, imgs):
-        with torch.no_grad():
-            output = self.segformer.inference_(imgs)
-            output = output == 2
-        return output
+        self.conf_loss_fn = torch.nn.BCEWithLogitsLoss()
 
     def prepare_ROE(self, pts, mask, target_size=4096):
         B, N, H, W, C = pts.shape
@@ -109,105 +93,114 @@ class PointLoss(nn.Module):
 
         return loss
 
-    def edge_loss(self, points: torch.Tensor, gt_points: torch.Tensor, mask) -> torch.Tensor:
-        not_edge = ~depth_edge(gt_points[..., 2], rtol=0.03)
-        mask = torch.logical_and(mask, not_edge)
-        gt_points = torch.where(mask[..., None], gt_points, 1)
-
-        dx = points[..., :-1, :, :] - points[..., 1:, :, :]
-        dy = points[..., :, :-1, :] - points[..., :, 1:, :]
-        
-        gt_dx = gt_points[..., :-1, :, :] - gt_points[..., 1:, :, :]
-        gt_dy = gt_points[..., :, :-1, :] - gt_points[..., :, 1:, :]
-
-        mask_dx = mask[..., :-1, :] & mask[..., 1:, :]
-        mask_dy = mask[..., :, :-1] & mask[..., :, 1:]
-
-        MIN_ANGLE, MAX_ANGLE, BETA_RAD = math.radians(0.1), math.radians(90), math.radians(3)
-
-        loss_dx = mask_dx * _smooth(angle_diff_vec3(dx, gt_dx).clamp(MIN_ANGLE, MAX_ANGLE), beta=BETA_RAD)
-        loss_dy = mask_dy * _smooth(angle_diff_vec3(dy, gt_dy).clamp(MIN_ANGLE, MAX_ANGLE), beta=BETA_RAD)
-        loss = (loss_dx.mean(dim=(-2, -1)) + loss_dy.mean(dim=(-2, -1))) / (2 * max(points.shape[-3:-1]))
-
-        return loss
-
-    def forward(self, pred, gt):
+    def forward(self, pred, gt, father_cls=None):
         pred_local_pts = pred['local_points']
-        gt_local_pts = gt['local_points']
-        valid_masks = gt['valid_masks']
-        details = dict()
-        final_loss = 0.0
-
         B, N, H, W, _ = pred_local_pts.shape
 
-        weights_ = gt_local_pts[..., 2]
-        weights_ = weights_.clamp_min(0.1 * weighted_mean(weights_, valid_masks, dim=(-2, -1), keepdim=True))
-        weights_ = 1 / (weights_ + 1e-6)
+        gt_local_pts = gt['local_points']
+        valid_masks = gt['valid_masks']
+        weights = gt_local_pts[..., 2]
+        weights = weights.clamp_min(0.1 * weighted_mean(weights, valid_masks, dim=(-2, -1), keepdim=True))
+        weights = 1 / (weights + 1e-6)
+
+        gt['weights'] = weights
+        
+        details = dict()
+        final_loss = 0.0
 
         # alignment
         with torch.no_grad():
             xyz_pred_local = self.prepare_ROE(pred_local_pts.reshape(B, N, H, W, 3), valid_masks.reshape(B, N, H, W), target_size=self.local_align_res).contiguous()
             xyz_gt_local = self.prepare_ROE(gt_local_pts.reshape(B, N, H, W, 3), valid_masks.reshape(B, N, H, W), target_size=self.local_align_res).contiguous()
-            xyz_weights_local = self.prepare_ROE((weights_[..., None]).reshape(B, N, H, W, 1), valid_masks.reshape(B, N, H, W), target_size=self.local_align_res).contiguous()[:, :, 0]
+            xyz_weights_local = self.prepare_ROE((weights[..., None]).reshape(B, N, H, W, 1), valid_masks.reshape(B, N, H, W), target_size=self.local_align_res).contiguous()[:, :, 0]
 
             S_opt_local = align_points_scale(xyz_pred_local, xyz_gt_local, xyz_weights_local)
             S_opt_local[S_opt_local <= 0] *= -1
 
-        aligned_local_pts = S_opt_local.view(B, 1, 1, 1, 1) * pred_local_pts
+        details = {}
+        final_loss = 0.0
+
+        aligned_pred_local_pts = S_opt_local.view(B, 1, 1, 1, 1) * pred_local_pts
+        pred['aligned_local_points'] = aligned_pred_local_pts
 
         # local point loss
-        local_pts_loss = self.criteria_local(aligned_local_pts[valid_masks].float(), gt_local_pts[valid_masks].float()) * weights_[valid_masks].float()[..., None]
-
-        # conf loss
-        if self.train_conf:
-            pred_conf = pred['conf']
-
-            # probability loss
-            valid = local_pts_loss.detach().mean(-1, keepdims=True) < self.expected_dist_thresh
-            local_conf_loss = self.conf_loss_fn(pred_conf[valid_masks], valid.float())
-
-            sky_mask = self.predict_sky_mask(gt['imgs'].reshape(B*N, 3, H, W)).reshape(B, N, H, W)
-            sky_mask[valid_masks] = False
-            if sky_mask.sum() == 0:
-                sky_mask_loss = 0.0 * aligned_local_pts.mean()
-            else:
-                sky_mask_loss = self.conf_loss_fn(pred_conf[sky_mask], torch.zeros_like(pred_conf[sky_mask]))
-            
-            final_loss += 0.05 * (local_conf_loss + sky_mask_loss)
-            details['local_conf_loss'] = (local_conf_loss + sky_mask_loss)
-
-        final_loss += local_pts_loss.mean()
+        local_pts_loss = self.criteria_local(aligned_pred_local_pts[valid_masks].float(), gt_local_pts[valid_masks].float()) * weights[valid_masks].float()[..., None]
         details['local_pts_loss'] = local_pts_loss.mean()
+
+        pix = torch.from_numpy(get_pixel(H, W).T.reshape(H, W, 3)).to(gt_local_pts.device).float()[:, :].repeat(B, N, 1, 1, 1)
+        gt_rays = torch.einsum('bnij, bnhwj -> bnhwi', torch.inverse(gt['camera_intrinsics']), pix)[..., :2]
+        rays_loss = F.l1_loss(pred['rays'][..., :2].clone(), gt_rays)
+        final_loss += rays_loss
+        details['rays_loss'] = rays_loss
+
+        depth_loss = local_pts_loss[..., 2].mean()
+        details['depth_loss'] = depth_loss
+        final_loss += depth_loss
+
+        # Sparse depth loss
+        # use_depth_mask = pred['use_depth_mask'] if pred['use_depth_mask'] is not None else torch.zeros((B, N), device=gt_local_pts.device, dtype=torch.bool)
+        # sparse_depth_masks = torch.logical_and(valid_masks, gt['sparse_depth_masks'])
+        # sparse_depth_masks[~use_depth_mask] = 0
+        # if sparse_depth_masks.sum() > 0:
+        #     sparse_depth_loss = (self.criteria_local(aligned_pred_local_pts[..., 2][sparse_depth_masks].float(), gt_local_pts[..., 2][sparse_depth_masks].float()) * weights[sparse_depth_masks].float()).mean()
+        # else:
+        #     sparse_depth_loss = 0.0 * aligned_pred_local_pts.mean()
+        sparse_depth_loss = (self.criteria_local(aligned_pred_local_pts[..., 2][valid_masks].float(), gt_local_pts[..., 2][valid_masks].float()) * weights[valid_masks].float()).mean()
+        details['sparse_depth_loss'] = sparse_depth_loss
+        final_loss += sparse_depth_loss        
 
         # normal loss
         normal_batch_id = [i for i in range(len(gt['dataset_names'])) if gt['dataset_names'][i] in __HIGH_QUALITY_DATASETS__ + __MIDDLE_QUALITY_DATASETS__]
         if len(normal_batch_id) == 0:
-            normal_loss =  0.0 * aligned_local_pts.mean()
+            normal_loss =  0.0 * aligned_pred_local_pts.mean()
         else:
-            normal_loss = self.edge_loss(aligned_local_pts[normal_batch_id], gt_local_pts[normal_batch_id], valid_masks[normal_batch_id])
-            final_loss += normal_loss.mean()
+            normal_loss = self.noraml_loss(aligned_pred_local_pts[normal_batch_id], gt_local_pts[normal_batch_id], valid_masks[normal_batch_id])
+        final_loss += normal_loss.mean()
         details['normal_loss'] = normal_loss.mean()
 
-        # [Optional] Global Point Loss
-        if 'global_points' in pred and pred['global_points'] is not None:
-            gt_pts = gt['global_points']
+        # Metric loss
+        metric_batch = [i for i, x in enumerate(gt['dataset_names']) if x in __METRIC_DATASETS__]
+        if len(metric_batch) > 0:
+            gt_metric = S_opt_local[metric_batch] * gt['norm_factor'][metric_batch] / pred['norm_factor'][metric_batch]
+            metric_loss = (torch.log1p(pred['metric'][metric_batch]) - torch.log1p(gt_metric.view(len(metric_batch), 1)))**2
+            metric_loss = metric_loss.mean()
+        else:
+            metric_loss = 0.0 * pred['metric'].mean()
+        final_loss += metric_loss.mean()
+        details['metric_loss'] = metric_loss.mean()
 
-            pred_global_pts = pred['global_points'] * S_opt_local.view(B, 1, 1, 1, 1)
-            global_pts_loss = self.criteria_local(pred_global_pts[valid_masks].float(), gt_pts[valid_masks].float()) * weights_[valid_masks].float()[..., None]
+        # probability loss
+        pred_conf = pred['conf']
+        scale = 50.0  # 对应 beta = 0.02
+        pts_error = local_pts_loss.detach().mean(-1, keepdim=True)
+        target_conf = torch.exp(-scale * pts_error)
+        local_conf_loss = self.conf_loss_fn(pred_conf[valid_masks].float(), target_conf.float())
 
-            final_loss += global_pts_loss.mean()
-            details['global_pts_loss'] = global_pts_loss.mean()
+        sky_mask = father_cls.predict_sky_mask(gt['imgs'].reshape(B*N, 3, H, W)).reshape(B, N, H, W).clone()
+        sky_mask = ~sky_mask
+        sky_mask[valid_masks] = False
+        if sky_mask.sum() == 0:
+            sky_mask_loss = 0.0 * pred_conf.mean()
+        else:
+            sky_mask_loss = self.conf_loss_fn(pred_conf[sky_mask], torch.zeros_like(pred_conf[sky_mask]))
+        
+        final_loss += 0.05 * (local_conf_loss + sky_mask_loss)
+        details['local_conf_loss'] = (local_conf_loss + sky_mask_loss)
 
         return final_loss, details, S_opt_local
+
 
 # ---------------------------------------------------------------------------
 # CameraLoss: Affine-invariant Camera Pose
 # ---------------------------------------------------------------------------
 
 class CameraLoss(nn.Module):
-    def __init__(self, alpha=100):
+    def __init__(self):
         super().__init__()
-        self.alpha = alpha
+        self.trans_weight = 10
+        self.rot_weight = 0.1
+
+        self.criteria_points = nn.L1Loss(reduction='none')
 
     def rot_ang_loss(self, R, Rgt, eps=1e-6):
         """
@@ -221,16 +214,24 @@ class CameraLoss(nn.Module):
         trace = torch.diagonal(residual, dim1=-2, dim2=-1).sum(-1)
         cosine = (trace - 1) / 2
         R_err = torch.acos(torch.clamp(cosine, -1.0 + eps, 1.0 - eps))  # handle numerical errors and NaNs
-        return R_err.mean()         # [0, 3.14]
+        # return R_err.mean()         # [0, 3.14]
+        return R_err         # [0, 3.14]
     
     def forward(self, pred, gt, scale):
+        B = gt['camera_poses'].shape[0]
+
         pred_pose = pred['camera_poses']
         gt_pose = gt['camera_poses']
+
+        aligned_pred_local_points = pred['aligned_local_points']
+        gt_local_points = gt['local_points']
+        valid_masks = gt['valid_masks']
+        weights = gt['weights']
 
         B, N, _, _ = pred_pose.shape
 
         pred_pose_align = pred_pose.clone()
-        pred_pose_align[..., :3, 3] *=  scale.view(B, 1, 1)
+        # pred_pose_align[..., :3, 3] *=  scale.view(B, 1, 1)
         
         pred_w2c = se3_inverse(pred_pose_align)
         gt_w2c = se3_inverse(gt_pose)
@@ -245,23 +246,86 @@ class CameraLoss(nn.Module):
         gt_rel_all = torch.matmul(gt_w2c_exp, gt_pose_exp)
 
         mask = ~torch.eye(N, dtype=torch.bool, device=pred_pose.device)
+        mask = mask[None].repeat(B, 1, 1)
 
-        t_pred = pred_rel_all[..., :3, 3][:, mask, ...]
-        R_pred = pred_rel_all[..., :3, :3][:, mask, ...]
+        t_pred = pred_rel_all[..., :3, 3][mask, ...]
+        R_pred = pred_rel_all[..., :3, :3][mask, ...]
         
-        t_gt = gt_rel_all[..., :3, 3][:, mask, ...]
-        R_gt = gt_rel_all[..., :3, :3][:, mask, ...]
+        t_gt = gt_rel_all[..., :3, 3][mask, ...]
+        R_gt = gt_rel_all[..., :3, :3][mask, ...]
 
-        trans_loss = F.huber_loss(t_pred, t_gt, reduction='mean', delta=0.1)
+        trans_loss = F.huber_loss(t_pred, t_gt, reduction='none', delta=0.1).reshape(B, N, (N-1), 3)
         
         rot_loss = self.rot_ang_loss(
             R_pred.reshape(-1, 3, 3), 
             R_gt.reshape(-1, 3, 3)
-        )
+        ).reshape(B, N, (N-1))
+        final_loss = 0.0
+        details = {}
+        details['trans_loss'] = trans_loss.mean()
+        details['rot_loss'] = rot_loss.mean()
+        final_loss += self.rot_weight * rot_loss.mean()
+        # use_pose_mask = pred['use_pose_mask'] if 'use_pose_mask' in pred else torch.zeros((B, N), device=pred_pose.device, dtype=torch.bool)
+        # use_pose_mask = use_pose_mask.unsqueeze(2) & use_pose_mask.unsqueeze(1)
+        # use_pose_mask = use_pose_mask[mask].reshape(B, N, N-1)
         
-        total_loss = self.alpha * trans_loss + rot_loss
+        # details = {}
+        # final_loss = 0.0
+        # if use_pose_mask.sum() > 0:
+        #     details['trans_loss_prior'] = trans_loss[use_pose_mask].mean()
+        #     details['rot_loss_prior'] = rot_loss[use_pose_mask].mean()
 
-        return total_loss, dict(trans_loss=trans_loss, rot_loss=rot_loss)
+        #     final_loss += self.trans_weight * trans_loss[use_pose_mask].mean() + self.rot_weight * rot_loss[use_pose_mask].mean()
+        # else:
+        #     details['trans_loss_prior'] = 0.0 * trans_loss.mean()
+        #     details['rot_loss_prior'] = 0.0 * trans_loss.mean()
+
+        # trans_loss = trans_loss * 0
+        # if (~use_pose_mask).sum() > 0:
+        #     # only supervise edge
+        #     # non_edge_mask = gt['overlap_matrix'] < 0.01
+        #     edge_weight = torch.ones_like(mask, device=gt_pose.device, dtype=torch.float32)
+        #     # edge_weight[non_edge_mask] = 0.1
+        #     edge_weight = edge_weight[mask].reshape(B, N, N-1)
+        #     reweight_trans_loss = trans_loss*edge_weight[..., None]
+        #     reweight_rot_loss = rot_loss*edge_weight
+
+        #     details['trans_loss'] = trans_loss[~use_pose_mask].mean()
+        #     details['rot_loss'] = rot_loss[~use_pose_mask].mean()
+
+        #     details['edge_trans_loss'] = reweight_trans_loss[~use_pose_mask].mean()
+        #     details['edge_rot_loss'] = reweight_rot_loss[~use_pose_mask].mean()
+            
+        #     final_loss += self.trans_weight * trans_loss[~use_pose_mask].mean() + self.rot_weight * rot_loss[~use_pose_mask].mean()
+        #     # final_loss += self.trans_weight * reweight_trans_loss[~use_pose_mask].mean() + self.rot_weight * reweight_rot_loss[~use_pose_mask].mean()
+        # else:
+        #     details['trans_loss'] = 0.0 * trans_loss.mean()
+        #     details['rot_loss'] = 0.0 * trans_loss.mean()
+
+        # # -------------------------  Unproject loss  -------------------------
+        # # aligned_local_pts, gt_pts_cam: B x N x H x W x 3
+        # pred_rel_pts = torch.einsum('bnmij, bmhwj -> bnmhwi', pred_rel_all, homogenize_points(aligned_pred_local_points))[..., :3]
+        # gt_rel_pts = torch.einsum('bnmij, bmhwj -> bnmhwi', gt_rel_all, homogenize_points(gt_local_points))[..., :3]
+        # B, N, _, H, W, _ = gt_rel_pts.shape
+
+        # identity_mask = ~torch.eye(N, dtype=torch.bool, device=gt_rel_pts.device) # Shape: N x N, 对角线为 False
+        # identity_mask = identity_mask.view(1, N, N, 1, 1).expand(B, N, N, H, W)
+
+        # user_mask_expanded = valid_masks.unsqueeze(1).expand(B, N, N, H, W)
+        # weights_expanded = weights.unsqueeze(1).expand(B, N, N, H, W)
+        # final_mask = identity_mask & user_mask_expanded & gt['overlap_mask']
+
+        # unproject_loss_all_points = self.criteria_points(pred_rel_pts.float(), gt_rel_pts.float()).mean(dim=-1)
+        # weighted_point_loss = unproject_loss_all_points * weights_expanded.float()
+        # weighted_point_loss[~final_mask] = 0.0
+        # sum_point_loss_ij = weighted_point_loss.sum(dim=(-1, -2))
+        # num_valid_points_ij = final_mask.sum(dim=(-1, -2)).float()
+        # avg_unproject_loss_ij = sum_point_loss_ij / (num_valid_points_ij + 1e-6) # Shape (B, N, N)
+
+        # final_loss += avg_unproject_loss_ij.mean() * 0.5
+        # details['unproject_loss'] = avg_unproject_loss_ij.mean()
+
+        return final_loss, details
 
 ## Matching loss Coarse stage
 class RoMav2CoarseLoss(nn.Module):
@@ -588,7 +652,9 @@ class Pi3Loss(nn.Module):
         geo_prediction=False,
     ):
         super().__init__()
-        self.point_loss = PointLoss(train_conf=train_conf)
+        self.point_loss = PointLoss()
+        if train_conf:
+            self.prepare_segformer()
         self.camera_loss = CameraLoss()
         self.coarse_matching= coarse_matching
         if coarse_matching:
@@ -597,68 +663,106 @@ class Pi3Loss(nn.Module):
         if fine_matching:
             self.refiner_matching_loss = RoMav2RefinerLoss()
         self.geo_prediction=geo_prediction
+        self.use_pred_normalize=True
 
-    def prepare_gt(self, gt):
+
+
+    def prepare_segformer(self):
+        import sys
+        sys.path.append('/mnt/bt/dengjunyuan/Programmes/MoGe')
+        from moge.model.v2 import MoGeModel
+        self.moge = MoGeModel.from_pretrained("Ruicheng/moge-2-vits-normal").cuda()    
+        # self.segformer = EncoderDecoder()
+        # self.segformer.load_state_dict(torch.load('ckpts/segformer.b0.512x512.ade.160k.pth.bin', map_location=torch.device('cpu'), weights_only=False)['state_dict'])
+        # self.segformer = self.segformer.cuda()
+
+    def predict_sky_mask(self, imgs):
+        with torch.no_grad():
+            output = self.moge.infer(imgs)
+            output = output['mask']
+        return output
+    def prepare_gt(self, gt, ref_idxs=None):
         gt_pts = gt['pts3d']
         masks = gt['valid_mask']
         poses = gt['camera_pose']
+        imgs    = gt['images']
 
+        device = imgs.device
         B, N, H, W, _ = gt_pts.shape
 
         # transform to first frame camera coordinate
-        w2c_target = se3_inverse(poses[:, 0])
+        if ref_idxs is None:
+            w2c_target = se3_inverse(poses[:, 0])
+        else:
+            w2c_target = se3_inverse(poses[torch.arange(B, device=device), ref_idxs])
         gt_pts = torch.einsum('bij, bnhwj -> bnhwi', w2c_target, homogenize_points(gt_pts))[..., :3]
         poses = torch.einsum('bij, bnjk -> bnik', w2c_target, poses)
+
+        extrinsics = se3_inverse(poses)
+        gt_local_pts = torch.einsum('bnij, bnhwj -> bnhwi', extrinsics, homogenize_points(gt_pts))[..., :3]
 
         # normalize points
         valid_batch = masks.sum([-1, -2, -3]) > 0
         if valid_batch.sum() > 0:
             B_ = valid_batch.sum()
-            all_pts = gt_pts[valid_batch].clone()
+            all_pts = gt_local_pts[valid_batch].clone()
             all_pts[~masks[valid_batch]] = 0
             all_pts = all_pts.reshape(B_, N, -1, 3)
             all_dis = all_pts.norm(dim=-1)
             norm_factor = all_dis.sum(dim=[-1, -2]) / (masks[valid_batch].float().sum(dim=[-1, -2, -3]) + 1e-8)
 
             gt_pts[valid_batch] = gt_pts[valid_batch] / norm_factor[..., None, None, None, None]
-            poses[valid_batch, ..., :3, 3] /= norm_factor[..., None, None]
+            gt_local_pts[valid_batch] = gt_local_pts[valid_batch] / norm_factor[..., None, None, None, None]
+            poses = poses.clone()
+            poses[valid_batch, ..., :3, 3] = poses[valid_batch, ..., :3, 3] / norm_factor[..., None, None]
 
-        extrinsics = se3_inverse(poses)
-        gt_local_pts = torch.einsum('bnij, bnhwj -> bnhwi', extrinsics, homogenize_points(gt_pts))[..., :3]
-        
-        dataset_names = gt['dataset']
 
-        return dict(
-            imgs = gt['images'],
+        dataset_names = gt['dataset'][0]
+        gt_intrs = gt['camera_intrinsics']
+
+        # sparse_depth_masks = torch.stack([view['sparse_depth'] for view in gt], dim=1) > 0
+
+        ret = dict(
+            imgs=imgs,
             global_points=gt_pts,
             local_points=gt_local_pts,
+            # sparse_depth_masks=sparse_depth_masks,
             valid_masks=masks,
             camera_poses=poses,
-            dataset_names=dataset_names
+            camera_intrinsics=gt_intrs,
+            dataset_names=dataset_names,
+            norm_factor=norm_factor,
+            overlap_mask=gt['overlap_mask'] if 'overlap_mask' in gt else None,
+            overlap_matrix=gt['overlap_matrix'] if 'overlap_matrix' in gt else None
         )
+
+        return ret
     
     def normalize_pred(self, pred, gt):
-        local_points = pred['local_points']
-        camera_poses = pred['camera_poses']
-        B, N, H, W, _ = local_points.shape
         masks = gt['valid_masks']
+        local_points = pred['local_points']
 
-        # normalize predict points
-        all_pts = local_points.clone()
-        all_pts[~masks] = 0
-        all_pts = all_pts.reshape(B, N, -1, 3)
-        all_dis = all_pts.norm(dim=-1)
-        norm_factor = all_dis.sum(dim=[-1, -2]) / (masks.float().sum(dim=[-1, -2, -3]) + 1e-8)
-        local_points  = local_points / norm_factor[..., None, None, None, None]
+        B, N, H, W, _ = local_points.shape
+        
+        if self.use_pred_normalize:
+            # normalize predict points
+            all_pts = local_points.clone()
+            all_pts[~masks] = 0
+            all_pts = all_pts.reshape(B, N, -1, 3)
+            all_dis = all_pts.norm(dim=-1)
+            norm_factor = all_dis.sum(dim=[-1, -2]) / (masks.float().sum(dim=[-1, -2, -3]) + 1e-8)
+            norm_factor[masks.sum([-1, -2, -3]) == 0] = 1
 
-        if 'global_points' in pred and pred['global_points'] is not None:
-            pred['global_points'] /= norm_factor[..., None, None, None, None]
+            local_points  = local_points / norm_factor[..., None, None, None, None]
 
-        camera_poses_normalized = camera_poses.clone()
-        camera_poses_normalized[..., :3, 3] /= norm_factor.view(B, 1, 1)
+            pred['local_points'] = pred['local_points'] / norm_factor[..., None, None, None, None]
+            pred['camera_poses'][..., :3, 3] /= norm_factor.view(B, 1, 1)
+            pred['norm_factor'] = norm_factor
 
-        pred['local_points'] = local_points
-        pred['camera_poses'] = camera_poses_normalized
+
+            pred['norm_factor'] = norm_factor
+        else:
+            pred['norm_factor'] = torch.ones((B,), device=local_points.device)
 
         return pred
 
@@ -666,20 +770,20 @@ class Pi3Loss(nn.Module):
         final_loss = 0.0
         details = dict()
         if self.geo_prediction:
-            gt = self.prepare_gt(gt_raw)
+            gt = self.prepare_gt(gt_raw, ref_idxs=pred['ref_idxs'] if 'ref_idxs' in pred else None)
             geo_prediction = self.normalize_pred(pred['geo_prediction'], gt)
 
 
 
             # Local Point Loss
-            point_loss, point_loss_details, scale = self.point_loss(geo_prediction, gt)
+            point_loss, point_loss_details, scale = self.point_loss(geo_prediction, gt, self)
             final_loss += point_loss
             details.update(point_loss_details)
 
             # Camera Loss
             camera_loss, camera_loss_details = self.camera_loss(geo_prediction, gt, scale)
-            # final_loss += camera_loss
-            final_loss += camera_loss * 0.1
+            final_loss += camera_loss
+            final_loss += camera_loss
             details.update(camera_loss_details)
 
         if self.coarse_matching:
