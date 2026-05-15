@@ -58,6 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tracking_conf", type=float, default=0.6)
     parser.add_argument("--min_overlap", type=float, default=0.25)
     parser.add_argument("--loop_conf", type=float, default=0.6)
+    parser.add_argument("--loop_weight_gp", type=float, default=1.0)
+    parser.add_argument("--loop_weight_ba", type=float, default=1.0)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--end", type=int, default=100000)
     parser.add_argument("--running_keyframe", action="store_true")
@@ -714,6 +716,7 @@ def run_post_optimization(
         imgs,
         args.save_path,
         skip_gp=False,
+        loop_weight_gp=args.loop_weight_gp,
     )
     torch.cuda.empty_cache()
     rotation_estimator.BA_iteration(
@@ -721,6 +724,7 @@ def run_post_optimization(
         save_dense=args.save_dense,
         imgs=imgs,
         shared_intrinsics=True,
+        loop_weight=args.loop_weight_ba,
     )
 
     if args.save_tum_pose:

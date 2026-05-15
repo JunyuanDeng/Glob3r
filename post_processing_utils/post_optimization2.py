@@ -96,6 +96,26 @@ class PostOptimization:
         """
         self.scale_per_center_image_dict = scale_per_center_image_dict
 
+    def _make_loop_observation_weights(self, loop_weight, device=None, dtype=torch.float64):
+        """Build per-observation weights for tracks created from loop matches.
+
+        Inputs:
+            loop_weight: float multiplier for loop-closure observations.
+            device: optional torch device for the returned tensor.
+            dtype: torch dtype for the returned tensor.
+        Output:
+            Tensor[O] with value loop_weight on loop observations and 1 otherwise.
+        """
+        num_observations = len(self.camera_rays)
+        target_device = device
+        if target_device is None and hasattr(self, "loop_observation_mask"):
+            target_device = self.loop_observation_mask.device
+        weights = torch.ones(num_observations, dtype=dtype, device=target_device)
+        if hasattr(self, "loop_observation_mask"):
+            loop_mask = self.loop_observation_mask.to(device=target_device)
+            weights[loop_mask] = loop_weight
+        return weights
+
 
     def InitializeFromMaximumSpanningTree(
         self,
@@ -634,6 +654,7 @@ class PostOptimization:
         all_points_indices = []
         all_camera_indices = []
         all_conf = []
+        all_loop_observation_masks = []
         all_rgbs = []
         
         global_point_offset = 0
@@ -682,6 +703,13 @@ class PostOptimization:
 
             coords_all = torch.cat([coords, outside_coords], dim=0)
             conf_all = torch.cat([conf, outside_conf], dim=0)
+            loop_observation_mask = torch.cat(
+                [
+                    torch.zeros_like(conf, dtype=torch.bool),
+                    torch.ones_like(outside_conf, dtype=torch.bool),
+                ],
+                dim=0,
+            )
             depth_conf_raw = torch.cat([depth_conf, outside_depth_conf], dim=0)
             camera_index_all = torch.cat([torch.arange(window_start_index, window_end_index, device=device), outside_global_indices])
 
@@ -703,6 +731,7 @@ class PostOptimization:
             tracking_mask = tracking_mask[:, point_mask]
             coords_all = coords_all[:, point_mask]
             conf_all = conf_all[:, point_mask]
+            loop_observation_mask = loop_observation_mask[:, point_mask]
             
             # Transpose first so observations are grouped by point id.
             p_idx, f_idx = torch.where(tracking_mask.T) 
@@ -744,6 +773,7 @@ class PostOptimization:
             all_points_indices.append(p_idx + global_point_offset)
             all_camera_indices.append(curr_camera_indices)
             all_conf.append(conf_all[f_idx, p_idx])
+            all_loop_observation_masks.append(loop_observation_mask[f_idx, p_idx])
             all_rgbs.append(mean_rgbs)
             
             global_point_offset += num_valid_tracks
@@ -756,6 +786,7 @@ class PostOptimization:
             self.points_indices = torch.cat(all_points_indices)
             self.camera_indices = torch.cat(all_camera_indices)
             self.conf = torch.cat(all_conf)
+            self.loop_observation_mask = torch.cat(all_loop_observation_masks)
             self.rgbs = torch.cat(all_rgbs)
         
         if only_keyframe:
@@ -783,6 +814,7 @@ class PostOptimization:
         assert self.points_indices.shape[0] == num_observations, self.points_indices.shape
         assert self.camera_indices.shape[0] == num_observations, self.camera_indices.shape
         assert self.conf.shape[0] == num_observations, self.conf.shape
+        assert self.loop_observation_mask.shape[0] == num_observations, self.loop_observation_mask.shape
         assert self.rgbs.shape == (num_points, 3), self.rgbs.shape
         if num_observations > 0:
             assert int(self.points_indices.max()) < num_points, (self.points_indices.max(), num_points)
@@ -791,6 +823,7 @@ class PostOptimization:
     def global_positioning_optim(
         self,
         only_keyframe=False,
+        loop_weight=1.0,
         GLOBAL_POSITIONER_OPTIONS=config.GLOBAL_POSITIONER_OPTIONS,
         device="cuda",
         ):
@@ -798,6 +831,7 @@ class PostOptimization:
 
         Inputs:
             only_keyframe: bool. If True, optimize selected keyframe centers only.
+            loop_weight: float residual weight multiplier for loop observations.
             GLOBAL_POSITIONER_OPTIONS: dict with LM iteration/loss settings.
             device: str or torch.device.
         Required state:
@@ -836,7 +870,7 @@ class PostOptimization:
                     all_indices = torch.arange(scales.shape[0], device=scales.device)
                     self.scales.optimize_indices = all_indices[~torch.isin(all_indices, scale_indices)]
 
-            def forward(self, translations, camera_indices, point_indices, is_calibrated, conf):
+            def forward(self, translations, camera_indices, point_indices, is_calibrated, conf, obs_weights):
                 """Compute bearing residuals for all observations.
 
                 Inputs:
@@ -845,13 +879,14 @@ class PostOptimization:
                     point_indices: LongTensor[O].
                     is_calibrated: BoolTensor[N or K].
                     conf: Tensor[O].
+                    obs_weights: Tensor[O], extra observation weights.
                 Output:
                     Tensor[O, 4] residuals expected by InstantSFM pairwise_cost.
                 """
                 camera_translations = self.translations
                 points_3d = self.points_3d
                 loss = cost_fn(points_3d[point_indices], camera_translations[camera_indices], self.scales, translations, is_calibrated[camera_indices])
-                loss = loss * conf.unsqueeze(-1)
+                loss = loss * conf.unsqueeze(-1) * obs_weights.sqrt().unsqueeze(-1)
                 return loss
 
         
@@ -879,6 +914,7 @@ class PostOptimization:
             "point_indices": self.points_indices.to(device),
             "is_calibrated": torch.ones(self.N, dtype=torch.bool, device=device),
             "conf": self.conf.to(device),
+            "obs_weights": self._make_loop_observation_weights(loop_weight, device=device),
         }
 
         window_size = 4
@@ -1090,6 +1126,7 @@ class PostOptimization:
             imgs,
             save_path, 
             skip_gp=False,
+            loop_weight_gp=1.0,
         ):
         """Build tracks and estimate global camera translations.
 
@@ -1107,6 +1144,7 @@ class PostOptimization:
             imgs: Tensor[N, 3, H, W].
             save_path: output directory for poses_gp.txt.
             skip_gp: bool. If True, use current poses and skip LM.
+            loop_weight_gp: float residual weight multiplier for loop observations.
         Outputs:
             Sets intrinsics Tensor[N, 3, 3] in original pixels, track tensors,
             self.extrinsic_estimated Tensor[N, 4, 4], and writes poses_gp.txt.
@@ -1136,7 +1174,7 @@ class PostOptimization:
             self.invalid_ray = []
             self.tracking_points_3d_estimated = self.tracking_points_3d.clone()
         else:
-            self.global_positioning_optim()
+            self.global_positioning_optim(loop_weight=loop_weight_gp)
             self.FilterTracksByAngle()
             self.NormalizeReconstruction()
         save_kitti_poses(self.extrinsic_estimated, os.path.join(save_path, "poses_gp.txt"))
@@ -1397,6 +1435,7 @@ class PostOptimization:
             return_reproj_res=False,
             shared_intrinsics=False,
             camera_type=2,
+            loop_weight=1.0,
             device="cuda",
             BUNDLE_ADJUSTER_OPTIONS=config.BUNDLE_ADJUSTER_OPTIONS,
         ):
@@ -1406,6 +1445,7 @@ class PostOptimization:
             return_reproj_res: bool. If True, cache per-camera reprojection results.
             shared_intrinsics: bool. If True, optimize one shared intrinsic vector.
             camera_type: int. 2 uses SIMPLE_RADIAL; otherwise simple pinhole.
+            loop_weight: float residual weight multiplier for loop observations.
             device: str or torch.device for LM tensors.
             BUNDLE_ADJUSTER_OPTIONS: dict with LM and optimization flags.
         Required state:
@@ -1448,7 +1488,7 @@ class PostOptimization:
                 self.points_3d = nn.Parameter(TrackingTensor(points_3d))
                 self.extrinsics.trim_SE3_grad = True
 
-            def forward(self, points_2d, camera_indices, point_indices, camera_pps):
+            def forward(self, points_2d, camera_indices, point_indices, camera_pps, obs_weights):
                 """Compute reprojection residuals.
 
                 Inputs:
@@ -1456,6 +1496,7 @@ class PostOptimization:
                     camera_indices: LongTensor[O_valid].
                     point_indices: LongTensor[O_valid].
                     camera_pps: Tensor[N, 2], fixed principal points.
+                    obs_weights: Tensor[O_valid], extra observation weights.
                 Output:
                     Tensor[O_valid, 2] pixel residuals.
                 """
@@ -1469,9 +1510,10 @@ class PostOptimization:
                 points_3d = self.points_3d
                 points_proj = cost_fn(points_3d[point_indices], ext, intrin, camera_pps[camera_indices])
                 loss = points_proj - points_2d
+                loss = loss * obs_weights.sqrt().unsqueeze(-1)
                 return loss
 
-            def reproj_result(self, points_2d, camera_indices, point_indices, camera_pps):
+            def reproj_result(self, points_2d, camera_indices, point_indices, camera_pps, obs_weights):
                 """Return projected points and residuals for diagnostics.
 
                 Inputs:
@@ -1479,6 +1521,7 @@ class PostOptimization:
                     camera_indices: LongTensor[O_valid].
                     point_indices: LongTensor[O_valid].
                     camera_pps: Tensor[N, 2].
+                    obs_weights: Tensor[O_valid], accepted for API parity.
                 Outputs:
                     points_proj: Tensor[O_valid, 2].
                     reproj_loss: Tensor[O_valid, 2].
@@ -1522,10 +1565,12 @@ class PostOptimization:
         camera_indices_list = []
         point_indices_list = []
         points_3d_list = []
+        obs_weights_list = []
         point_indice_last = None
 
         invalid_ray_set = set(self.invalid_ray)
         invalid_points_set = set(self.invalid_points)
+        obs_weights_all = self._make_loop_observation_weights(loop_weight)
         for track_idx, point_indice in enumerate(self.points_indices):
             point_indice = point_indice.item()
             if track_idx in invalid_ray_set:
@@ -1538,11 +1583,13 @@ class PostOptimization:
             points_2d_list.append(self.features_2d[track_idx])
             camera_indices_list.append(self.camera_indices[track_idx])
             point_indices_list.append(len(points_3d_list)-1)
+            obs_weights_list.append(float(obs_weights_all[track_idx].item()))
 
         points_2d = torch.tensor(np.array(points_2d_list), dtype=torch.float64, device=device)
         camera_indices = torch.tensor(np.array(camera_indices_list), dtype=torch.int32, device=device)
         point_indices = torch.tensor(np.array(point_indices_list), dtype=torch.int32, device=device)  
         points_3d = torch.tensor(np.array(points_3d_list), dtype=torch.float64, device=device)
+        obs_weights = torch.tensor(np.array(obs_weights_list), dtype=torch.float64, device=device)
         points_2d *= torch.tensor([self.scale_w, self.scale_h], device=device)[None]    
 
 
@@ -1557,6 +1604,7 @@ class PostOptimization:
             "camera_indices": camera_indices,
             "point_indices": point_indices,
             "camera_pps": camera_pps,
+            "obs_weights": obs_weights,
         }
 
         window_size = 4
@@ -1752,7 +1800,7 @@ class PostOptimization:
         ply_el = PlyElement.describe(vertex, 'vertex')
         PlyData([ply_el], text=False).write(os.path.join(save_path, filename))
 
-    def BA_iteration(self, save_path=None, save_dense=False, imgs=None, shared_intrinsics=False,):
+    def BA_iteration(self, save_path=None, save_dense=False, imgs=None, shared_intrinsics=False, loop_weight=1.0):
         """Run repeated BA and reprojection filtering, then save artifacts.
 
         Inputs:
@@ -1760,6 +1808,7 @@ class PostOptimization:
             save_dense: bool. If True, save a dense depth-derived PLY.
             imgs: Tensor[N, 3, H, W], required when saving point colors.
             shared_intrinsics: bool. If True, optimize one shared intrinsic vector.
+            loop_weight: float residual weight multiplier for loop observations.
         Outputs:
             Updates optimized camera/point state. Writes poses_final.txt,
             intrinsics.txt, distortions.txt, and either points_dense.ply or points.ply.
@@ -1768,11 +1817,11 @@ class PostOptimization:
         if not hasattr(self, 'distorction_coeffs'):
             self.distorction_coeffs = torch.zeros(self.N, 1)
         for iter_idx in range(3):
-            self.BA(return_reproj_res=False, shared_intrinsics=shared_intrinsics)
+            self.BA(return_reproj_res=False, shared_intrinsics=shared_intrinsics, loop_weight=loop_weight)
             reproj_thres = config.INLIER_THRESHOLD_OPTIONS['max_reprojection_error'] * max(1, 10 * (3 - iter_idx))
             self.FilterTracksByReprojectionNormalized(max_reprojection_error=reproj_thres)
             torch.cuda.empty_cache()
-        self.BA(return_reproj_res=True, shared_intrinsics=shared_intrinsics)
+        self.BA(return_reproj_res=True, shared_intrinsics=shared_intrinsics, loop_weight=loop_weight)
         torch.cuda.empty_cache()
         
         if save_path is not None:
