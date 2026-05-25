@@ -3,11 +3,13 @@ import os
 from queue import Queue
 
 import kornia
+import gtsam
 import networkx as nx
 import open3d as o3d
 import pypose as pp
 import torch
 import tqdm
+from gtsam import symbol
 from pypose.optim.kernel import Huber
 from scipy.sparse import csc_matrix, diags, lil_matrix
 from scipy.spatial.transform import Rotation as R
@@ -1030,13 +1032,16 @@ class PostOptimization:
             keyframe_res,
             tracking_conf_thres, vis_thres, depth_conf_thres,
         )
-        optimized_c2w = self.coarse_loop_optim(
+        loop_res = self.coarse_loop_optim(
             selected_idx
         )
 
         poses_list = []
         for i in range(self.N):
-            poses_list.append(optimized_c2w[i, :3, :4])
+            Xi = loop_res.atSimilarity3(symbol('x', i))
+            R = Xi.rotation()
+            t = np.asarray(Xi.translation()).reshape(3, 1)
+            poses_list.append(np.hstack([R.matrix(), t.reshape(3, 1)]))
         self.c2w_pose = torch.tensor(np.stack(poses_list), dtype=torch.float64)
         self.w2c_pose = closed_form_inverse_se3(self.c2w_pose)
         self.point_clouds_global = torch.einsum('nij, nhwj -> nhwi', self.c2w_pose, homogenize_points(self.point_clouds_local).to(torch.float64))[..., :3]
@@ -1184,7 +1189,7 @@ class PostOptimization:
             selected_idx,
             keyframe_scale_optim=False,
             ):
-        """Optimize a robust Sim3 pose graph with PyPose.
+        """Optimize a Sim3 pose graph with GTSAM.
 
         Inputs:
             selected_idx: list[int] global keyframe ids. The first keyframe is fixed.
@@ -1194,54 +1199,38 @@ class PostOptimization:
             self.translation_estimated_c2w: Tensor[N, 3].
             self.loop_relative_pose: dict from coarse_loop_estimation().
         Outputs:
-            ndarray[N, 4, 4] optimized c2w matrices. The rotation block is
-            projected back to SE3 by removing each node's Sim3 scale.
+            gtsam.Values containing optimized Similarity3 variables x(i).
         """
 
-        translations_np = self.translation_estimated_c2w.detach().cpu().numpy()
-        bbox_min = np.percentile(translations_np, 10, axis=0)
-        bbox_max = np.percentile(translations_np, 90, axis=0)
-        scene_extent = max(float(np.linalg.norm(bbox_max - bbox_min)), 1.0)
-        adjacent_steps = np.linalg.norm(np.diff(translations_np, axis=0), axis=1)
-        valid_steps = adjacent_steps[adjacent_steps > 1e-6]
-        median_step = float(np.median(valid_steps)) if len(valid_steps) > 0 else 0.02 * scene_extent
+        graph = gtsam.NonlinearFactorGraph()
+        initial = gtsam.Values()
 
-        def make_sim3_matrix(R, t, s):
-            """Build a 4x4 Sim3 matrix using the [sR | t] convention.
+        def make_sim3(R, t, s):
+            """Build a GTSAM Similarity3 value.
 
             Inputs:
-                R: ndarray[3, 3].
-                t: array-like[3], matrix translation.
+                R: ndarray[3, 3] or Tensor[3, 3].
+                t: array-like[3].
                 s: float scale.
             Output:
-                ndarray[4, 4].
+                gtsam.Similarity3.
             """
-            R = np.asarray(R.detach().cpu() if torch.is_tensor(R) else R, dtype=float)
+            rot_mat = np.asarray(R.detach().cpu() if torch.is_tensor(R) else R, dtype=float)
+            rot = gtsam.Rot3(rot_mat)
             trans = np.asarray(t.detach().cpu() if torch.is_tensor(t) else t, dtype=float).reshape(3)
-            scale = float(s)
-            matrix = np.eye(4, dtype=np.float64)
-            matrix[:3, :3] = scale * R
-            matrix[:3, 3] = trans
-            return matrix
-
-        def make_sigmas(sig_rot, sig_trans, sig_scale):
-            """Create a 7D Sim3 sigma vector for residual whitening."""
-            return np.array([
-                sig_rot, sig_rot, sig_rot,
-                sig_trans, sig_trans, sig_trans,
-                sig_scale,
-            ], dtype=np.float64)
+            return gtsam.Similarity3(rot, trans, float(s))
 
         def get_relative_pose_Rt(R_i, t_i, R_i1, t_i1):
-            """
-            c2w_i:  R_i, t_i
-            c2w_i1: R_i1, t_i1
-            
-            inv(c2w_i) = [R_i^T | -R_i^T @ t_i]
-            
-            relative = inv(c2w_i) @ c2w_i1
-            R_rel = R_i^T @ R_i1
-            t_rel = R_i^T @ (t_i1 - t_i)
+            """Compute the relative SE3 from c2w_i to c2w_i1.
+
+            Inputs:
+                R_i: ndarray[3, 3] or Tensor[3, 3], c2w rotation for frame i.
+                t_i: ndarray[3] or Tensor[3], c2w translation for frame i.
+                R_i1: ndarray[3, 3] or Tensor[3, 3], c2w rotation for frame i+1.
+                t_i1: ndarray[3] or Tensor[3], c2w translation for frame i+1.
+            Output:
+                R_rel: ndarray[3, 3].
+                t_rel: ndarray[3].
             """
             R_i = np.asarray(R_i.detach().cpu() if torch.is_tensor(R_i) else R_i, dtype=float)
             t_i = np.asarray(t_i.detach().cpu() if torch.is_tensor(t_i) else t_i, dtype=float)
@@ -1251,152 +1240,65 @@ class PostOptimization:
             t_rel = R_i.T @ (t_i1 - t_i)
             return R_rel, t_rel
 
-        def rotation_angle(R_delta):
-            """Return the SO3 angle in radians for a relative rotation matrix."""
-            cos_theta = (np.trace(R_delta) - 1.0) * 0.5
-            return float(np.arccos(np.clip(cos_theta, -1.0, 1.0)))
-
-        def should_accept_loop(loop_target, center_img, loop_pose):
-            """Reject loop edges that disagree too much with the current trajectory."""
-            scale = float(loop_pose["scale"])
-            if not np.isfinite(scale) or scale < 0.5 or scale > 2.0:
-                return False, "scale"
-
-            R_pred, t_pred = get_relative_pose_Rt(
-                self.rotation_estimated[loop_target].T,
-                self.translation_estimated_c2w[loop_target],
-                self.rotation_estimated[center_img].T,
-                self.translation_estimated_c2w[center_img],
-            )
-            R_meas = np.asarray(loop_pose["R"], dtype=float)
-            t_meas = np.asarray(loop_pose["t"], dtype=float).reshape(3)
-
-            rot_err = rotation_angle(R_meas @ R_pred.T)
-            trans_ref = max(float(np.linalg.norm(t_pred)), median_step, 1e-6)
-            trans_err = float(np.linalg.norm(t_meas - t_pred) / trans_ref)
-            if rot_err > np.deg2rad(45.0):
-                return False, "rotation"
-            if trans_err > 5.0:
-                return False, "translation"
-            return True, "accepted"
-
-        def loop_noise(loop_pose):
-            """Use match support and point residuals to weaken uncertain loops."""
-            num_matches = max(int(loop_pose.get("num_matches", 10)), 1)
-            rmse = float(loop_pose.get("rmse", 0.0))
-            residual_ref = max(0.02 * scene_extent, 1e-3)
-            match_factor = np.sqrt(50.0 / max(num_matches, 10))
-            residual_factor = max(1.0, rmse / residual_ref)
-            quality_factor = float(np.clip(match_factor * residual_factor, 1.0, 5.0))
-            return make_sigmas(
-                sig_rot=0.25 * quality_factor,
-                sig_trans=max(0.08 * scene_extent, 5.0 * median_step) * quality_factor,
-                sig_scale=0.30 * quality_factor,
-            )
-
-        initial_mats = []
         for i in range(self.N):
             R = self.rotation_estimated[i].T
             t = self.translation_estimated_c2w[i]
-            initial_mats.append(make_sim3_matrix(R, t, 1.0))
+            Xi = make_sim3(R, t, 1.0)
+            initial.insert(symbol('x', i), Xi)
 
-        edges = []
-        measurements = []
-        sigmas = []
-        seq_sigmas = make_sigmas(
-            sig_rot=0.03,
-            sig_trans=max(0.01 * scene_extent, 0.05 * median_step, 1e-3),
-            sig_scale=0.03,
+        prior_noise = gtsam.noiseModel.Diagonal.Sigmas(np.ones(7) * 1e-6)
+        X0 = make_sim3(np.eye(3), [0.0, 0.0, 0.0], 1.0)
+        graph.add(gtsam.PriorFactorSimilarity3(symbol('x', selected_idx[0]), X0, prior_noise))
+
+        sig_rot = 0.001
+        sig_trans = 0.001
+        sig_scale = 0.001
+        noise7 = gtsam.noiseModel.Diagonal.Sigmas(
+            np.array([
+                sig_rot, sig_rot, sig_rot,
+                sig_trans, sig_trans, sig_trans,
+                sig_scale,
+            ], dtype=float)
         )
         for i in range(self.N - 1):
             R_rel, t_rel = get_relative_pose_Rt(
                 self.rotation_estimated[i].T, self.translation_estimated_c2w[i],
-                self.rotation_estimated[i + 1].T, self.translation_estimated_c2w[i + 1]
+                self.rotation_estimated[i + 1].T, self.translation_estimated_c2w[i + 1],
             )
-            edges.append([i, i + 1])
-            measurements.append(make_sim3_matrix(R_rel, t_rel, 1.0))
-            sigmas.append(seq_sigmas)
+            Zij = make_sim3(R_rel, t_rel, 1.0)
+            graph.add(gtsam.BetweenFactorSimilarity3(symbol('x', i), symbol('x', i + 1), Zij, noise7))
 
-        accepted_loops = 0
-        rejected_loops = {}
+        sig_rot = 0.1
+        sig_trans = 0.1
+        sig_scale = 0.1
+        noise7 = gtsam.noiseModel.Diagonal.Sigmas(
+            np.array([
+                sig_rot, sig_rot, sig_rot,
+                sig_trans, sig_trans, sig_trans,
+                sig_scale,
+            ], dtype=float)
+        )
         for center_img, loop_res in self.loop_relative_pose.items():
             for loop_target, loop_pose in loop_res.items():
-                accept, reason = should_accept_loop(loop_target, center_img, loop_pose)
-                if not accept:
-                    rejected_loops[reason] = rejected_loops.get(reason, 0) + 1
-                    continue
-                edges.append([loop_target, center_img])
-                measurements.append(make_sim3_matrix(loop_pose['R'], loop_pose['t'], loop_pose['scale']))
-                sigmas.append(loop_noise(loop_pose))
-                accepted_loops += 1
-        if self.loop_relative_pose:
-            print(
-                "coarse_loop_optim: "
-                f"accepted {accepted_loops} loop edges, rejected {sum(rejected_loops.values())} {rejected_loops}"
-            )
+                Zij = make_sim3(loop_pose['R'], loop_pose['t'], loop_pose['scale'])
+                graph.add(gtsam.BetweenFactorSimilarity3(symbol('x', loop_target), symbol('x', center_img), Zij, noise7))
 
         if keyframe_scale_optim:
             for center_img, keyframe_scale_res in self.keyframe_relative_pose.items():
                 for next_keyframe, kf_res in keyframe_scale_res.items():
                     initial_R_rel = get_relative_pose_Rt(
-                                    self.rotation_estimated[next_keyframe].T, self.translation_estimated_c2w[next_keyframe],
-                                    self.rotation_estimated[center_img].T, self.translation_estimated_c2w[center_img]
-                                )
-                    print(next_keyframe, center_img)
-                    print(f"Measured:\n{kf_res}")
-                    print(f"Expected:\n{initial_R_rel}")
+                        self.rotation_estimated[next_keyframe].T,
+                        self.translation_estimated_c2w[next_keyframe],
+                        self.rotation_estimated[center_img].T,
+                        self.translation_estimated_c2w[center_img],
+                    )
+                    Zij = make_sim3(kf_res['R'], initial_R_rel[1], kf_res['scale'])
+                    graph.add(gtsam.BetweenFactorSimilarity3(symbol('x', next_keyframe), symbol('x', center_img), Zij, noise7))
 
-                    edges.append([next_keyframe, center_img])
-                    measurements.append(make_sim3_matrix(kf_res['R'], initial_R_rel[1], kf_res['scale']))
-                    sigmas.append(loop_noise(kf_res))
-
-        class PoseGraph(nn.Module):
-            """PyPose Sim3 graph with a hard root prior in whitened residual space."""
-
-            def __init__(self, nodes, root_index):
-                super().__init__()
-                self.nodes = pp.Parameter(nodes)
-                self.root_index = root_index
-
-            def forward(self, graph_edges, graph_measurements, graph_sigmas):
-                """Return whitened Sim3 residuals for all edges plus the root prior."""
-                node_i = self.nodes[graph_edges[:, 0]]
-                node_j = self.nodes[graph_edges[:, 1]]
-                edge_error = graph_measurements.Inv() @ node_i.Inv() @ node_j
-                edge_residual = edge_error.Log().tensor() / graph_sigmas
-                prior_residual = self.nodes[self.root_index].Log().tensor() / 1e-6
-                return torch.cat([edge_residual, prior_residual[None]], dim=0)
-
-        initial_tensor = torch.as_tensor(np.stack(initial_mats), dtype=torch.float64)
-        edge_tensor = torch.as_tensor(np.asarray(edges), dtype=torch.long)
-        measurement_tensor = torch.as_tensor(np.stack(measurements), dtype=torch.float64)
-        sigma_tensor = torch.as_tensor(np.stack(sigmas), dtype=torch.float64)
-
-        graph = PoseGraph(pp.mat2Sim3(initial_tensor), selected_idx[0])
-        import pypose.optim.solver as ppos
-        import pypose.optim.strategy as ppost
-        from pypose.optim.scheduler import StopOnPlateau
-
-        optimizer = pp.optim.LM(
-            graph,
-            solver=ppos.Cholesky(),
-            strategy=ppost.TrustRegion(radius=1e4),
-            kernel=Huber(1.345),
-            min=1e-6,
-            vectorize=False,
-        )
-        scheduler = StopOnPlateau(optimizer, steps=100, patience=5, decreasing=1e-3, verbose=False)
-        scheduler.optimize(input=(
-            edge_tensor,
-            pp.mat2Sim3(measurement_tensor),
-            sigma_tensor,
-        ))
-
-        optimized_mats = graph.nodes.matrix().detach().cpu().numpy()
-        for i in range(optimized_mats.shape[0]):
-            scale = np.cbrt(max(np.linalg.det(optimized_mats[i, :3, :3]), 1e-12))
-            optimized_mats[i, :3, :3] /= scale
-        return optimized_mats
+        params = gtsam.LevenbergMarquardtParams()
+        optimizer = gtsam.LevenbergMarquardtOptimizer(graph, initial, params)
+        result = optimizer.optimize()
+        return result
 
     def NormalizeReconstruction(self, fixed_scale=False, extent=10., p0=0.1, p1=0.9):
         """Normalize refined camera centers and sparse points.
