@@ -25,7 +25,7 @@ from pi3.models.layers.matcher import sample_multiview, save_refined_matches, to
 
 from post_processing_utils.tree import BFS
 from post_processing_utils.save_camera_traj import save_cameras_with_axes_to_ply_torch, save_tum_txt
-from post_processing_utils.post_optimization2 import PostOptimization
+from post_processing_utils.post_optimization import PostOptimization
 from post_processing_utils.feature_extractor import extract_keypoints, initialize_feature_extractors
 
 from LoopModels.LoopModel import LoopDetector

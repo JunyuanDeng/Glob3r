@@ -1,462 +1,647 @@
-import torch
 import argparse
-import numpy as np
-import cv2
 import os
+import random
+
+import cv2
 import networkx as nx
-from scipy.spatial.transform import rotation
-from torch._tensor import Tensor
-from queue import Queue
-from sklearn.linear_model import RANSACRegressor
+import numpy as np
+import torch
+from torch import Tensor
 from tqdm import tqdm
-
-from pi3.utils.basic import load_images_as_tensor, write_ply, load_and_preprocess_images, load_and_preprocess_images_origin_size
-from pi3.utils.geometry import depth_edge
-from pi3.models.pi3post import Pi3
-#from pi3.models.pi3x import Pi3X
-from pi3.models.pi3x_training import Pi3X
-
-from pi3.utils.device import to_cpu
-from pi3.utils.geometry import homogenize_points
-from pi3.utils.vggsfm_utils import generate_rank_by_dino
-from dataset_vggt.util import closed_form_inverse_se3
-from pi3.models.layers.matcher import sample_multiview, save_refined_matches, to_pixel_coordinates, sample_coords_weighted
-
-
-from post_processing_utils.tree import BFS
-from post_processing_utils.save_camera_traj import save_cameras_with_axes_to_ply_torch
-from post_processing_utils.post_optimization import PostOptimization
-from post_processing_utils.feature_extractor import extract_keypoints, initialize_feature_extractors
 
 from LoopModels.LoopModel import LoopDetector
 from loop_utils.config_utils import load_config
-from loop_utils.connected_component import merge_indices, build_index_multi, get_sorted_adjacency, get_special_sorted_adjacency
-from post_processing_utils.triangulate import triangulate_per_candidate
+from loop_utils.connected_component import get_special_sorted_adjacency
+from pi3.models.layers.matcher import sample_coords_weighted
+from pi3.models.pi3x_training import Pi3X
+from pi3.utils.basic import load_and_preprocess_images, load_and_preprocess_images_origin_size
+from pi3.utils.device import to_cpu
+from pi3.utils.vggsfm_utils import generate_rank_by_dino
+from post_processing_utils.post_optimization import PostOptimization
+from post_processing_utils.save_camera_traj import save_tum_txt
+
+
 def seed_all_random_engines(seed: int) -> None:
-    import random
+    """Seed Python, NumPy, and PyTorch RNGs.
+
+    Inputs:
+        seed: int random seed.
+    Outputs:
+        None.
+    """
     np.random.seed(seed)
     torch.manual_seed(seed)
     random.seed(seed)
 
-if __name__ == '__main__':
-    # --- Argument Parsing ---
-    parser = argparse.ArgumentParser(description="Run inference with the Pi3 model.")
-    
-    parser.add_argument("--data_path", type=str, default='/mnt/bt/dengjunyuan/datasets/tanks_and_temples/image_set/Barn',
-                        help="Path to the input image directory or a video file.")
-    parser.add_argument("--save_path", type=str, default='/mnt/bt/dengjunyuan/experiments/pi3_roma/tnt/Barn',
-                        help="Path to save the output .ply file.")
-    parser.add_argument("--interval", type=int, default=-1,
-                        help="Interval to sample image. Default: 1 for images dir, 10 for video")
-    parser.add_argument("--window_size", type=int, default=20,
-                        help="window_size")
-    parser.add_argument("--num_points", type=int, default=512,
-                        help="num_points per view")
-    parser.add_argument("--anchor_imgs_per_window", type=int, default=2,
-                        help="anchor_imgs_per_window")
-    parser.add_argument("--ckpt", type=str, default="/mnt/bt/dengjunyuan/Programmes/Pi3X/outputs/pi3x_matching_refine/ckpts/best_model/pytorch_model.bin",
-                        help="Path to the model checkpoint file. Default: None")
-    parser.add_argument("--device", type=str, default='cuda',
-                        help="Device to run inference on ('cuda' or 'cpu'). Default: 'cuda'")
-    parser.add_argument(
-        "--running_keyframe",
-        action="store_true",
-        help="enable running keyframe mode"
-    )   
-    parser.add_argument(
-        "--coarse_loop",
-        action="store_true",
-        help="enable running keyframe mode"
-    )    
-    parser.add_argument(
-        "--save_dense",
-        action="store_true",
-        help="save_dense pts"
-    )  
-    parser.add_argument("--depth_conf", type=float, default=0.1,
-                        help="depth_conf")
-    parser.add_argument("--pgo_noise", type=float, default=0.1,
-                        help="pgo_noise")
-    parser.add_argument("--tracking_conf", type=float, default=0.7,
-                        help="tracking_conf")
-    parser.add_argument("--loop_conf", type=float, default=0.6,
-                        help="loop_conf")
-    parser.add_argument("--start", type=int, default=0,
-                        help="start")
-    parser.add_argument("--end", type=int, default=100000,
-                        help="end")
-    parser.add_argument(
-        "--plot_matching",
-        action="store_true",
-        help="enable running keyframe mode"
-    ) 
-    args = parser.parse_args()
-    if args.interval < 0:
-        args.interval = 10 if args.data_path.endswith('.mp4') else 1
-    print(f'Sampling interval: {args.interval}')
 
-    # 0. Set random seed
+def build_parser() -> argparse.ArgumentParser:
+    """Create the CLI parser for fixed or dynamic keyframe reconstruction.
+
+    Inputs:
+        None.
+    Outputs:
+        argparse.ArgumentParser with model, data, matching, and output options.
+    """
+    parser = argparse.ArgumentParser(description="Run inference with the Pi3 model.")
+    parser.add_argument("--keyframe_mode", choices=["fixed", "dynamic"], default="fixed")
+    parser.add_argument("--data_path", type=str, default="/mnt/bt/dengjunyuan/datasets/tanks_and_temples/image_set/Barn")
+    parser.add_argument("--save_path", type=str, default="/mnt/bt/dengjunyuan/experiments/pi3_roma/tnt/Barn")
+    parser.add_argument("--interval", type=int, default=-1)
+    parser.add_argument("--window_size", type=int, default=20)
+    parser.add_argument("--num_points", type=int, default=512)
+    parser.add_argument("--anchor_imgs_per_window", type=int, default=2)
+    parser.add_argument(
+        "--ckpt",
+        type=str,
+        default="/mnt/bt/dengjunyuan/Programmes/Pi3X/outputs/pi3x_matching_refine/ckpts/best_model/pytorch_model.bin",
+    )
+    parser.add_argument("--fine_matching_ckpt", type=str, default="ckpts/roma_model_refiners_part.pth")
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--depth_conf", type=float, default=0.1)
+    parser.add_argument("--tracking_conf", type=float, default=None)
+    parser.add_argument("--pgo_noise", type=float, default=0.1)
+    parser.add_argument("--min_overlap", type=float, default=0.25)
+    parser.add_argument("--loop_conf", type=float, default=0.6)
+    parser.add_argument("--loop_gp_weight", type=float, default=1.0)
+    parser.add_argument("--loop_ba_weight", type=float, default=1.0)
+    parser.add_argument("--start", type=int, default=0)
+    parser.add_argument("--end", type=int, default=100000)
+    parser.add_argument("--running_keyframe", action="store_true")
+    parser.add_argument("--save_tum_pose", action="store_true")
+    parser.add_argument("--save_dense", action="store_true")
+    parser.add_argument("--coarse_loop", action="store_true")
+    parser.add_argument("--plot_matching", action="store_true")
+    return parser
+
+
+def configure_runtime(args: argparse.Namespace) -> None:
+    """Finalize runtime options and deterministic settings.
+
+    Inputs:
+        args: argparse.Namespace. Mutates args.interval when it is negative.
+    Outputs:
+        None.
+    """
+    if args.interval < 0:
+        args.interval = 10 if args.data_path.endswith(".mp4") else 1
+    if args.tracking_conf is None:
+        args.tracking_conf = 0.7 if args.keyframe_mode == "fixed" else 0.6
+    print(f"Sampling interval: {args.interval}")
+    print(f"Keyframe mode: {args.keyframe_mode}")
+
     torch.backends.cudnn.enabled = False
     torch.backends.cudnn.benchmark = True
     torch.backends.cudnn.deterministic = True
-
-    # Set seed for reproducibility
     seed_all_random_engines(0)
 
 
-    # 1. Prepare model
-    print(f"Loading model...")
-    device = torch.device(args.device)
-    if args.ckpt is not None:
-        # model = Pi3(
-        #     train_conf=True,
-        #     load_vggt=False,
-        #     fine_matching=True,
-        #     fine_matching_ckpt='ckpts/roma_model_refiners_part.pth',
-        #     geo_prediction=True
-        # ).to(device).eval()
-        from safetensors.torch import load_file
-        # weight = load_file("/mnt/bt/dengjunyuan/Programmes/Pi3/ckpts/model.safetensors")
-        # missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
-        modelX = Pi3X(
-            use_multimodal=False,
-            geo_prediction=True,
-            coarse_matching=True,
-            fine_matching=True,
-            fine_matching_ckpt='ckpts/roma_model_refiners_part.pth'
-            ).to(device).eval()
-        
-        ## ==============================================================================================================
-        ## load original model
-        ## ==============================================================================================================
-        
-        missing_keys, unexpected_keys = modelX.load_state_dict(torch.load(args.ckpt), strict=False)
-        # weight = load_file("/mnt/bt/dengjunyuan/Programmes/Pi3/ckpts/model.safetensors")
-        # missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
-        print(f"Missing keys: {missing_keys}")
-        print(f"Unexpected keys: {unexpected_keys}")
+def load_model(args: argparse.Namespace, device: torch.device) -> Pi3X:
+    """Load Pi3X and checkpoint weights.
 
-        # if args.ckpt.endswith('.safetensors'):
-        #     from safetensors.torch import load_file
-        #     weight = load_file(args.ckpt)
-        # else:
-        #     weight = torch.load(args.ckpt, map_location=device, weights_only=False)
-        
-        # missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
-        # print(f"Missing keys: {missing_keys}")
-        # print(f"Unexpected keys: {unexpected_keys}")
+    Inputs:
+        args: argparse.Namespace with args.ckpt.
+        device: torch.device, usually cuda.
+    Outputs:
+        Pi3X in eval mode on device.
+    """
+    print("Loading model...")
+    model = Pi3X(
+        use_multimodal=False,
+        geo_prediction=True,
+        coarse_matching=True,
+        fine_matching=True,
+    ).to(device).eval()
+    missing_keys, unexpected_keys = model.load_state_dict(torch.load(args.ckpt), strict=False)
+    print(f"Missing keys: {missing_keys}")
+    print(f"Unexpected keys: {unexpected_keys}")
+    return model
 
-        ## =============================================================================================================
-        ## load relative model
-        ## =============================================================================================================
-        # weight = torch.load("/mnt/bt/dengjunyuan/Programmes/Pi3/outputs/pi3_highres_relative_all_l1_5camloss_only_cam_point_version2/ckpts/best_model/pytorch_model.bin", map_location=device, weights_only=False)
-        # missing_keys, unexpected_keys = model.load_state_dict(weight, strict=False)
-        # print(f"Missing keys: {missing_keys}")
-        # print(f"Unexpected keys: {unexpected_keys}")
-    else:
-        model = Pi3.from_pretrained("yyfz233/Pi3").to(device).eval()
-        # or download checkpoints from `https://huggingface.co/yyfz233/Pi3/resolve/main/model.safetensors`, and `--ckpt ckpts/model.safetensors`
 
-    loop_config=load_config('configs/loop_config.yaml')
-    loop_config['Loop']['SALAD']['similarity_threshold'] = args.loop_conf
-    loop_detector = LoopDetector(
-        image_dir=None,
-        config=loop_config
-    )
+def load_loop_detector(loop_conf: float) -> LoopDetector:
+    """Load the loop detector with the requested similarity threshold.
 
+    Inputs:
+        loop_conf: float threshold for loop candidate retrieval.
+    Outputs:
+        LoopDetector with descriptors model loaded.
+    """
+    loop_config = load_config("configs/loop_config.yaml")
+    loop_config["Loop"]["SALAD"]["similarity_threshold"] = loop_conf
+    loop_detector = LoopDetector(image_dir=None, config=loop_config)
     loop_detector.load_model()
-    # 2. Prepare input data
-    # Load the images as VGGT (518 pixels max) and original size
-    # the original size will be used for instantsfm refine
-    imgs = (load_and_preprocess_images(args.data_path, interval=args.interval, load_range=[args.start, args.end])).to(device)
-    imgs_origin: Tensor = load_and_preprocess_images_origin_size(args.data_path, interval=args.interval, load_range=[args.start, args.end])
-    N, _, h, w = imgs.shape
-    h_origin, w_origin = imgs_origin.shape[-2:]
-    # from torchvision.utils import save_image
-    # for i in range(N):
-    #     save_image(imgs[i], f"imgs/{i+1:06d}.jpg")
-    # compute the scale between processing size and original size
-    scale_w = w_origin/w
-    scale_h = h_origin/h
+    return loop_detector
 
-    # set some tracking parameters
-    tracking_conf_thres = args.tracking_conf
-    keyframe_tracking_conf_thres = args.tracking_conf
-    vis_thres: float = 0.05
-    depth_conf_thres = args.depth_conf
 
-    # we select `anchor_imgs_per_window` keyframe from a window with length `window_size`
-    window_size = args.window_size
-    anchor_imgs_per_window = args.anchor_imgs_per_window
+def load_inputs(args: argparse.Namespace, device: torch.device):
+    """Load resized network images and original-size images.
 
-    # selection of keyframes based on dinov2 class feature. Using FPS selection criterion
+    Inputs:
+        args: argparse.Namespace with data_path, interval, start, end.
+        device: torch.device for network images.
+    Outputs:
+        imgs: Tensor[N, 3, H, W] on device, resized/preprocessed.
+        imgs_origin: Tensor[N, 3, H0, W0] on CPU, original-size preprocessed.
+        image_path_list: list[str] length N.
+    """
+    imgs, image_path_list = load_and_preprocess_images(
+        args.data_path,
+        interval=args.interval,
+        load_range=[args.start, args.end],
+        return_img_list=True,
+    )
+    imgs = imgs.to(device)
+    imgs_origin: Tensor = load_and_preprocess_images_origin_size(
+        args.data_path,
+        interval=args.interval,
+        load_range=[args.start, args.end],
+    )
+    return imgs, imgs_origin, image_path_list
+
+
+def append_matching_result(matching_dict, result, center_image_indices, window_index: int, window_size: int) -> None:
+    """Append a per-window matching result into the global keyframe cache."""
+    for img_num, center_image_idx in enumerate(center_image_indices):
+        if center_image_idx not in matching_dict:
+            matching_dict[center_image_idx] = {
+                "warp": result["finer_matching_AB"]["warp_AB"][img_num : img_num + 1],
+                "conf": result["finer_matching_AB"]["confidence_AB"][img_num : img_num + 1, ..., 0].sigmoid(),
+                "window_index": window_index,
+            }
+            continue
+
+        matching_dict[center_image_idx]["warp"] = torch.cat(
+            [
+                matching_dict[center_image_idx]["warp"],
+                result["finer_matching_AB"]["warp_AB"][img_num : img_num + 1][:, window_size:],
+            ],
+            dim=1,
+        )
+        matching_dict[center_image_idx]["conf"] = torch.cat(
+            [
+                matching_dict[center_image_idx]["conf"],
+                result["finer_matching_AB"]["confidence_AB"][img_num : img_num + 1, window_size:, ..., 0].sigmoid(),
+            ],
+            dim=1,
+        )
+
+
+def select_keyframes_by_dino(imgs: Tensor, args: argparse.Namespace, device: torch.device):
+    """Select fixed keyframes per window with DINOv2 FPS ranking."""
     dino_v2_model = torch.hub.load("facebookresearch/dinov2", "dinov2_vitb14_reg")
     dino_v2_model.eval()
     dino_v2_model = dino_v2_model.to(device)
+
     selected_idx = []
-    for i in range(np.ceil(N/window_size).astype(int)):
-        selected_imgs = imgs[i*window_size:(i+1)*window_size]
+    for window_index in range(int(np.ceil(imgs.shape[0] / args.window_size))):
+        selected_imgs = imgs[window_index * args.window_size : (window_index + 1) * args.window_size]
         selected_idx_per_window = generate_rank_by_dino(
             selected_imgs,
-            min(anchor_imgs_per_window, len(selected_imgs)),
-            dino_v2_model=dino_v2_model
+            min(args.anchor_imgs_per_window, len(selected_imgs)),
+            dino_v2_model=dino_v2_model,
         )
         selected_idx_per_window.sort()
-        # recover the idx into the original idx
-        selected_idx_per_window = [i*window_size+j for j in selected_idx_per_window]
-        selected_idx.extend(selected_idx_per_window)
+        selected_idx.extend([window_index * args.window_size + idx for idx in selected_idx_per_window])
 
-    loop_detector.extract_descriptors_img(imgs_origin[selected_idx])
-    loop_detector.find_loop_closures()
-    loop_results = get_special_sorted_adjacency(loop_detector.loop_closures)
-    # selected_idx[-3] = 294
-    
-    # we input the model with number of image "processing_window" and for each window with "anchor_imgs_per_processing_window" keyframes
-    # window_size != processing_window as we still want to evenly select keyframes
+    del dino_v2_model
+    torch.cuda.empty_cache()
+    return selected_idx
+
+
+def run_fixed_window_inference(
+    model: Pi3X,
+    imgs: Tensor,
+    args: argparse.Namespace,
+    dtype: torch.dtype,
+    device: torch.device,
+):
+    """Run Pi3X over overlapping windows using preselected fixed keyframes."""
+    selected_idx = select_keyframes_by_dino(imgs, args, device)
+    num_images = imgs.shape[0]
+    window_size = args.window_size
     processing_window = 2 * window_size
-    anchor_imgs_per_processing_window = 2 * anchor_imgs_per_window
+    anchor_imgs_per_processing_window = 2 * args.anchor_imgs_per_window
 
-
-    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     matching_dict = {}
     local_points_list = []
     camera_relative_poses = []
     depth_conf_list = []
     intrinsic_normalized_list = []
 
-    # 3. Run inference
-    # we input "processing_window" images and "anchor_imgs_per_processing_window" keyframes
-    # then we silde the window with "window_size" overlap
-    keyframe_res = None
-    keyframe_res_dict = {}
-    ## first run for all keyframes
-    running_keyframe = args.running_keyframe
-    plot_matching = args.plot_matching
-    if running_keyframe:
-        with torch.no_grad():
-            with torch.amp.autocast('cuda', dtype=dtype):
-                for loop_center, loop_list in tqdm(loop_results.items()):
-                    keyframe_res_dict[loop_center] = (to_cpu(
-                        modelX.inference(
-                                imgs[selected_idx][loop_list][None],  # Add batch dimension
-                                imgs[selected_idx][loop_list][None],  # Add batch dimension
-                                tracking_idx=[0]
-                            )
-                    ))
-        # import torch.nn.functional as F
-        # from torchvision.utils import save_image
-        # for loop_center, loop_list in (loop_results.items()):
-        #     warped_coarse = F.grid_sample(
-        #         imgs[selected_idx][loop_list],                      # [N,3,Hb,Wb]
-        #         keyframe_res_dict[loop_center]['coarse_matching_AB']['warp_AB'][0].cuda(),                        # [N,Ha,Wa,2]  (normalized)
-        #         mode="bilinear",
-        #         padding_mode="zeros",        # 越界填0；也可以 "border"
-        #         align_corners=False
-        #     )
-        #     warped_invalid_coarse = keyframe_res['coarse_matching_AB']['confidence_AB'][track_idx, ..., 0].sigmoid() < keyframe_tracking_conf_thres
-        #     warped_coarse[warped_invalid_coarse.unsqueeze(1).repeat(1, 3, 1, 1)] = 0
-        #     save_image(warped_coarse, f"keyframe_warp/warped_coarse_{track_idx}.png")
-        #     warped = F.grid_sample(
-        #         imgs[selected_idx][other_indices],                      # [N,3,Hb,Wb]
-        #         keyframe_res['finer_matching_AB']['warp_AB'][track_idx][other_indices].cuda(),                      # [N,Ha,Wa,2]  (normalized)
-        #         mode="bilinear",
-        #         padding_mode="zeros",        # 越界填0；也可以 "border"
-        #         align_corners=False
-        #     )
-        #     thres = 0.7
-        #     warped_invalid = keyframe_res['finer_matching_AB']['confidence_AB'][track_idx, other_indices, ..., 0].sigmoid() < keyframe_tracking_conf_thres
-        #     warped[warped_invalid.unsqueeze(1).repeat(1, 3, 1, 1)] = 0
-        #     save_image(torch.cat([imgs[selected_idx][track_idx:track_idx+1], warped]), f"keyframe_warp/warped_{track_idx}.png")
+    for window_index in tqdm(range(int(np.ceil(num_images / window_size)) - 1)):
+        start_idx = window_index * window_size
+        end_idx = min(start_idx + processing_window, num_images)
+        anchor_imgs_idx = selected_idx[
+            window_index * args.anchor_imgs_per_window :
+            window_index * args.anchor_imgs_per_window + anchor_imgs_per_processing_window
+        ]
+        tracking_idx = [idx - start_idx for idx in anchor_imgs_idx]
 
-
-    for window_i in tqdm(range(np.ceil(N/window_size).astype(int)-1)):
-        # the start and end images idx of the window
-        # anchor_imgs_idx is the idx of the keyframes in the whole sequence
-        # input_query_point is the keypoints of the keyframes
-        # tracking_idx is the idx of the keyframes in the window
-        imgs_idx_start, imgs_idx_end = window_i*window_size, min(window_i*window_size+processing_window, N)
-        anchor_imgs_idx = selected_idx[window_i*anchor_imgs_per_window:window_i*anchor_imgs_per_window+anchor_imgs_per_processing_window]
-        tracking_idx = [idx-window_i*window_size for idx in anchor_imgs_idx]
         with torch.no_grad():
-            with torch.amp.autocast('cuda', dtype=dtype):
+            with torch.amp.autocast("cuda", dtype=dtype):
                 torch.cuda.empty_cache()
-                # res = to_cpu(
-                #     model.inference(
-                #             imgs[imgs_idx_start:imgs_idx_end][None],  # Add batch dimension
-                #             imgs[imgs_idx_start:imgs_idx_end][None],  # Add batch dimension
-                #             tracking_idx=tracking_idx
-                #         )
-                #     )
-                resX = to_cpu(
-                    modelX.inference(
-                        imgs[imgs_idx_start:imgs_idx_end][None],
-                        imgs[imgs_idx_start:imgs_idx_end][None],
-                        tracking_idx=tracking_idx
-                        )
+                result = to_cpu(
+                    model.inference(
+                        imgs[start_idx:end_idx][None],
+                        imgs[start_idx:end_idx][None],
+                        tracking_idx=tracking_idx,
                     )
-                local_points_list.append(resX["local_points"])
-                camera_relative_poses.append(resX["camera_relative_poses"])
-                depth_conf_list.append(resX["conf"])
-                intrinsic_normalized_list.append(resX["intrinsic_normalized"])
+                )
 
-                # we store the tracking result on a dict
-                for img_num, center_image_idx in enumerate(anchor_imgs_idx):
-                    if center_image_idx not in matching_dict:
-                        matching_dict[center_image_idx] = {
-                            "warp": resX['finer_matching_AB']['warp_AB'][img_num:img_num+1],
-                            "conf": resX['finer_matching_AB']['confidence_AB'][img_num:img_num+1, ..., 0].sigmoid()
-                        }
-                    # if there is already a keyframe in the dict, we compare the confidence of the new keyframe with the existing one
-                    # we processing the overlapping region and replace the existing one if the new one has higher confidence
-                    else:
-                        # we concatenate the new results (non-overlaping frames) with the existing ones
-                        # for example, we set 40 as windows length, with 20 overlaping.
-                        # when there are 2 windows processed, we compare the last 20 frames of the existing results with
-                        # first 20 frames of the new results. and then we concatenate the last 20 frame of the new results
-                        # forming 60 frames.
-                        matching_dict[center_image_idx]['warp'] = torch.cat([
-                            matching_dict[center_image_idx]['warp'], 
-                            resX['finer_matching_AB']['warp_AB'][img_num:img_num+1][:, window_size:]
-                        ], dim=1)
-                        matching_dict[center_image_idx]['conf'] = torch.cat([
-                            matching_dict[center_image_idx]['conf'], 
-                            resX['finer_matching_AB']['confidence_AB'][img_num:img_num+1, window_size:, ..., 0].sigmoid()
-                        ], dim=1)
-                        
+        local_points_list.append(result["local_points"])
+        camera_relative_poses.append(result["camera_relative_poses"])
+        depth_conf_list.append(result["conf"])
+        intrinsic_normalized_list.append(result["intrinsic_normalized"])
+        append_matching_result(matching_dict, result, anchor_imgs_idx, window_index, window_size)
 
-    # scale_between_window = []
-    # for wind_idx in range(len(depth_conf_list)-1):
-    #     depth_conf_overlap = torch.logical_and(
-    #         depth_conf_list[wind_idx][0, window_size:window_size*2].expand(-1, -1, -1, 3).sigmoid()>(depth_conf_thres*2),
-    #         depth_conf_list[wind_idx+1][0, :window_size].expand(-1, -1, -1, 3).sigmoid()>(depth_conf_thres*2)
-    #         )
-    #     scale_between_window.append(
-    #         (local_points_list[wind_idx][0, window_size:window_size*2][depth_conf_overlap] / 
-    #         (local_points_list[wind_idx+1][0, :window_size])[depth_conf_overlap]).median().item()
-    #     )
-    # cumulative_scales = np.cumprod(scale_between_window)
-    # all_scales = np.concatenate(([1.0], cumulative_scales))
+    return (
+        matching_dict,
+        local_points_list,
+        camera_relative_poses,
+        depth_conf_list,
+        intrinsic_normalized_list,
+        selected_idx,
+    )
 
-    # average camera intrinsic
-    result_intrinsic = torch.zeros((N, 3, 3), dtype=intrinsic_normalized_list[0].dtype, device=intrinsic_normalized_list[0].device)
-    count_intrinsic  = torch.zeros(N, dtype=torch.int32, device=intrinsic_normalized_list[0].device)
+
+def run_dynamic_window_inference(
+    model: Pi3X,
+    imgs: Tensor,
+    args: argparse.Namespace,
+    dtype: torch.dtype,
+):
+    """Run Pi3X over overlapping temporal windows.
+
+    Inputs:
+        model: Pi3X in eval mode.
+        imgs: Tensor[N, 3, H, W].
+        args: argparse.Namespace with window_size and min_overlap.
+        dtype: torch dtype for autocast.
+    Outputs:
+        matching_dict: dict keyed by global keyframe id. Each value has:
+            warp: Tensor[1, T_total, H, W, 2] in normalized grid coords.
+            conf: Tensor[1, T_total, H, W] in probability space.
+            window_index: int source window.
+        local_points_list: list[Tensor[1, T, H, W, 3]].
+        camera_relative_poses: list[Tensor[1, T, T, 4, 4]].
+        depth_conf_list: list[Tensor[1, T, H, W, 1]] logits.
+        intrinsic_normalized_list: list[Tensor[1, T, 3, 3]].
+        selected_idx: sorted list[int], selected global keyframes.
+    """
+    num_images = imgs.shape[0]
+    window_size = args.window_size
+    processing_window = 2 * window_size
+    matching_dict = {}
+    local_points_list = []
+    camera_relative_poses = []
+    depth_conf_list = []
+    intrinsic_normalized_list = []
+    keyframe_dynamic = []
+    prev_tracking_idx = []
+
+    for window_index in tqdm(range(int(np.ceil(num_images / window_size)) - 1)):
+        start_idx = window_index * window_size
+        end_idx = min(start_idx + processing_window, num_images)
+        with torch.no_grad():
+            with torch.amp.autocast("cuda", dtype=dtype):
+                torch.cuda.empty_cache()
+                result = to_cpu(
+                    model.inference(
+                        imgs[start_idx:end_idx][None],
+                        imgs[start_idx:end_idx][None],
+                        tracking_idx=None,
+                        prev_selected_idx=prev_tracking_idx,
+                        min_overlap=args.min_overlap,
+                        window_size=window_size,
+                    )
+                )
+
+        current_keyframes = [idx + start_idx for idx in result["tracking_idx"]]
+        keyframe_dynamic.append(current_keyframes)
+        prev_tracking_idx = [idx - window_size for idx in result["tracking_idx"] if idx >= window_size]
+
+        local_points_list.append(result["local_points"])
+        camera_relative_poses.append(result["camera_relative_poses"])
+        depth_conf_list.append(result["conf"])
+        intrinsic_normalized_list.append(result["intrinsic_normalized"])
+
+        append_matching_result(matching_dict, result, current_keyframes, window_index, window_size)
+
+    return (
+        matching_dict,
+        local_points_list,
+        camera_relative_poses,
+        depth_conf_list,
+        intrinsic_normalized_list,
+        sorted({idx for group in keyframe_dynamic for idx in group}),
+    )
+
+
+def run_window_inference(
+    model: Pi3X,
+    imgs: Tensor,
+    args: argparse.Namespace,
+    dtype: torch.dtype,
+    device: torch.device,
+):
+    """Route to fixed or dynamic keyframe inference."""
+    if args.keyframe_mode == "fixed":
+        return run_fixed_window_inference(model, imgs, args, dtype, device)
+    if args.keyframe_mode == "dynamic":
+        return run_dynamic_window_inference(model, imgs, args, dtype)
+    raise ValueError(f"Unsupported keyframe mode: {args.keyframe_mode}")
+
+
+def average_intrinsics(intrinsic_normalized_list, num_images: int, window_size: int) -> Tensor:
+    """Average per-window normalized intrinsics into one shared sequence intrinsic.
+
+    Inputs:
+        intrinsic_normalized_list: list[Tensor[1, T, 3, 3]].
+        num_images: int N.
+        window_size: int stride between overlapping windows.
+    Outputs:
+        Tensor[N, 3, 3], currently repeated from the global mean intrinsic.
+    """
+    processing_window = 2 * window_size
+    result_intrinsic = torch.zeros(
+        (num_images, 3, 3),
+        dtype=intrinsic_normalized_list[0].dtype,
+        device=intrinsic_normalized_list[0].device,
+    )
+    count_intrinsic = torch.zeros(num_images, dtype=torch.int32, device=intrinsic_normalized_list[0].device)
     for intrinsic_window_index, intrinsic_normalized in enumerate(intrinsic_normalized_list):
-        result_intrinsic[intrinsic_window_index * window_size: intrinsic_window_index * window_size+processing_window] += intrinsic_normalized.squeeze()
-        count_intrinsic[intrinsic_window_index * window_size: intrinsic_window_index * window_size+processing_window] += 1
+        start = intrinsic_window_index * window_size
+        end = start + processing_window
+        result_intrinsic[start:end] += intrinsic_normalized.squeeze()
+        count_intrinsic[start:end] += 1
     result_intrinsic /= count_intrinsic.unsqueeze(-1).unsqueeze(-1)
+    return result_intrinsic.mean(dim=0).expand_as(result_intrinsic)
 
-    single_intrinsic = True
-    result_intrinsic = result_intrinsic.mean(dim=0).expand_as(result_intrinsic)
 
-    # import pycolmap
-    # from instantsfm.utils.database import COLMAPDatabase
-    # db_path = "database.db"
-    # if os.path.exists(db_path):
-    #     os.remove(db_path)
-    # db = COLMAPDatabase.connect(db_path)
-    # db.create_tables()
-    # colmap_camera_list = []
-    # for cam_intrinsic in result_intrinsic:
-    #     colmap_camera_list.append(db.add_camera(
-    #         model=2,    # 模型名，pycolmap 会自动映射到正确的 model_id
-    #         width=w,
-    #         height=h,
-    #         params=[(1.2 * w +1.2 * h)/2, w/2, h/2, 0],
-    #         prior_focal_length=True   # 对应 prior_focal_length=1
-    #     ))
-    # colmap_image_list = []
-    # for i in range(N):
-    #     colmap_image_list.append(db.add_image(f"{int(i+1):06d}.jpg", colmap_camera_list[i]))
+def run_keyframe_loop_inference(
+    model: Pi3X,
+    imgs: Tensor,
+    selected_idx,
+    loop_results,
+    dtype: torch.dtype,
+):
+    """Run Pi3X matching for keyframe loop-candidate groups.
 
-    matches_dict = {}
-    colmap_keypoints_list = [[] for i in range(N)]
-    # we will use G to find MaximumSpanningTree for initial guess of poses
-    G = nx.Graph()
-    # keyframes_connection_dict: we have two keyframes, i and j, we first connect them with an edge (trackings from i to j)
-    # if after we find more tracks from j to i, we record this edge keyframes_connection_dict[(i, j)] = (j, i)
-    # we will use this dict when we do initial guess for rotation averaging
+    Inputs:
+        model: Pi3X in eval mode.
+        imgs: Tensor[N, 3, H, W].
+        selected_idx: list[int] of global keyframe ids.
+        loop_results: dict[int, list[int]], indices into selected_idx.
+        dtype: torch dtype for autocast.
+    Outputs:
+        keyframe_res_dict: dict keyed by loop center index in selected_idx.
+            Values are Pi3X inference outputs for the loop candidate group.
+    """
+    keyframe_res_dict = {}
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=dtype):
+            for loop_center, loop_list in tqdm(loop_results.items()):
+                keyframe_res_dict[loop_center] = to_cpu(
+                    model.inference(
+                        imgs[selected_idx][loop_list][None],
+                        imgs[selected_idx][loop_list][None],
+                        tracking_idx=[0],
+                    )
+                )
+    return keyframe_res_dict
+
+
+def write_match_image(img_a, kp1, img_b, kp2, save_path: str) -> None:
+    """Write a side-by-side OpenCV match visualization.
+
+    Inputs:
+        img_a: ndarray[H, W, 3] uint8 BGR.
+        kp1: list[cv2.KeyPoint].
+        img_b: ndarray[H, W, 3] uint8 BGR.
+        kp2: list[cv2.KeyPoint], same length as kp1.
+        save_path: output image path.
+    Outputs:
+        None. Writes save_path.
+    """
+    matches = [cv2.DMatch(i, i, 0) for i in range(len(kp1))]
+    output_img = cv2.drawMatches(
+        img_a,
+        kp1,
+        img_b,
+        kp2,
+        matches,
+        None,
+        flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS,
+    )
+    cv2.imwrite(save_path, output_img)
+
+
+def maybe_plot_keyframe_matches(
+    args: argparse.Namespace,
+    imgs_origin: Tensor,
+    selected_idx,
+    loop_results,
+    keyframe_res_dict,
+    idx_in_list: int,
+    center_image_query: Tensor,
+    center_image_query_y: Tensor,
+    center_image_query_x: Tensor,
+    scale_w: float,
+    scale_h: float,
+    keyframe_tracking_conf_thres: float,
+    w: int,
+    h: int,
+) -> None:
+    """Optionally save match visualizations for loop-candidate keyframes.
+
+    Inputs:
+        args: argparse.Namespace with save_path.
+        imgs_origin: Tensor[N, 3, H0, W0].
+        selected_idx: list[int] of global keyframe ids.
+        loop_results: dict[int, list[int]], indices into selected_idx.
+        keyframe_res_dict: Pi3X loop inference outputs.
+        idx_in_list: int center index in selected_idx.
+        center_image_query: Tensor[Q, 2] in network pixels.
+        center_image_query_y/x: LongTensor[Q] rounded query pixels.
+        scale_w/scale_h: float network-to-original pixel scale.
+        keyframe_tracking_conf_thres: float confidence threshold.
+        w/h: int network image width/height.
+    Outputs:
+        None. Writes images under save_path when matches exist.
+    """
+    if idx_in_list not in loop_results:
+        return
+
+    loop_corres_list = loop_results[idx_in_list]
+    idx_in_loop_list = loop_corres_list.index(idx_in_list)
+    keyframe_coords = (keyframe_res_dict[idx_in_list]["finer_matching_AB"]["warp_AB"][idx_in_loop_list] + 1) / 2
+    keyframe_coords = keyframe_coords * torch.tensor([w - 1, h - 1])[None, None, None]
+    keyframe_coords = keyframe_coords[:, center_image_query_y, center_image_query_x]
+    keyframe_conf = keyframe_res_dict[idx_in_list]["finer_matching_AB"]["confidence_AB"][idx_in_loop_list][
+        :, center_image_query_y, center_image_query_x
+    ].sigmoid()
+
+    os.makedirs(f"{args.save_path}/matches/matches_keyframe", exist_ok=True)
+    source_img = (imgs_origin[selected_idx][loop_corres_list[idx_in_loop_list]].permute(1, 2, 0) * 255).to(torch.uint8).cpu().numpy()[..., ::-1]
+    for key_frame_idx in range(1, len(loop_corres_list)):
+        kp1 = []
+        kp2 = []
+        for point_idx, (x, y) in enumerate(keyframe_coords[key_frame_idx]):
+            if x < 0 or y < 0 or keyframe_conf[key_frame_idx, point_idx, 0] <= keyframe_tracking_conf_thres:
+                continue
+            kp1.append(
+                cv2.KeyPoint(
+                    float(center_image_query[point_idx][0]) * scale_w,
+                    float(center_image_query[point_idx][1]) * scale_h,
+                    0.5,
+                )
+            )
+            kp2.append(cv2.KeyPoint(float(x) * scale_w, float(y) * scale_h, 0.5))
+        if not kp1:
+            continue
+        target_img = (imgs_origin[selected_idx][loop_corres_list[key_frame_idx]].permute(1, 2, 0) * 255).to(torch.uint8).cpu().numpy()[..., ::-1]
+        write_match_image(
+            source_img,
+            kp1,
+            target_img,
+            kp2,
+            f"{args.save_path}/matches/matches_keyframe/{idx_in_list}_{loop_corres_list[key_frame_idx]}.jpg",
+        )
+
+
+def maybe_plot_window_matches(
+    args: argparse.Namespace,
+    imgs: Tensor,
+    center_img: int,
+    frame_related_world_idx: int,
+    coords: Tensor,
+    conf: Tensor,
+    tracking_mask: Tensor,
+    sorted_indices: Tensor,
+    center_image_query: Tensor,
+    tracking_conf_thres: float,
+) -> None:
+    """Optionally save match visualizations within a sliding window.
+
+    Inputs:
+        args: argparse.Namespace with save_path.
+        imgs: Tensor[N, 3, H, W].
+        center_img: int global center image id.
+        frame_related_world_idx: int global related image id.
+        coords: Tensor[Q, 2] matched network pixels in related image.
+        conf: Tensor[Q] confidence probabilities.
+        tracking_mask: BoolTensor[Q] valid matches.
+        sorted_indices: LongTensor[M] sorting valid matches by confidence.
+        center_image_query: Tensor[Q, 2] center-image query pixels.
+        tracking_conf_thres: float confidence threshold.
+    Outputs:
+        None. Writes one jpg when valid matches exist.
+    """
+    os.makedirs(f"{args.save_path}/matches/matches_{center_img}", exist_ok=True)
+    kp1 = []
+    kp2 = []
+    for idx, (x, y) in enumerate(coords[tracking_mask][sorted_indices]):
+        if x < 0 or y < 0 or conf[tracking_mask][sorted_indices][idx] <= tracking_conf_thres:
+            continue
+        kp1.append(
+            cv2.KeyPoint(
+                float(center_image_query[tracking_mask][sorted_indices][idx][0]),
+                float(center_image_query[tracking_mask][sorted_indices][idx][1]),
+                0.5,
+            )
+        )
+        kp2.append(cv2.KeyPoint(float(x), float(y), 0.5))
+    if not kp1:
+        print(f"no refined match for pair {center_img} <-> {frame_related_world_idx}")
+        return
+    source_img = (imgs[center_img].permute(1, 2, 0) * 255).to(torch.uint8).cpu().numpy()[..., ::-1]
+    target_img = (imgs[frame_related_world_idx].permute(1, 2, 0) * 255).to(torch.uint8).cpu().numpy()[..., ::-1]
+    write_match_image(
+        source_img,
+        kp1,
+        target_img,
+        kp2,
+        f"{args.save_path}/matches/matches_{center_img}/{center_img}_fine_matches_{frame_related_world_idx}.jpg",
+    )
+
+
+def build_pose_graph(
+    args: argparse.Namespace,
+    imgs: Tensor,
+    imgs_origin: Tensor,
+    matching_dict,
+    local_points_list,
+    camera_relative_poses,
+    depth_conf_list,
+    selected_idx,
+    loop_results,
+    keyframe_res_dict,
+    scale_w: float,
+    scale_h: float,
+    h: int,
+    w: int,
+):
+    """Build the weighted graph and per-center relative data cache.
+
+    Inputs:
+        args: argparse.Namespace with thresholds, window_size, num_points.
+        imgs: Tensor[N, 3, H, W].
+        imgs_origin: Tensor[N, 3, H0, W0].
+        matching_dict: output of run_window_inference.
+        local_points_list: list[Tensor[1, T, H, W, 3]].
+        camera_relative_poses: list[Tensor[1, T, T, 4, 4]].
+        depth_conf_list: list[Tensor[1, T, H, W, 1]].
+        selected_idx: list[int] global keyframe ids.
+        loop_results: dict[int, list[int]], indices into selected_idx.
+        keyframe_res_dict: optional loop inference outputs.
+        scale_w/scale_h: float network-to-original pixel scale.
+        h/w: int network image height/width.
+    Outputs:
+        graph: networkx.Graph over global image ids, weighted by valid tracks.
+        keyframes_connection_dict: dict used to resolve duplicate keyframe edges.
+        scale_per_center_image_dict: dict keyed by center image. Each value stores
+            depth_scale, pose_scale, relative_pose, depth_related, depth_conf,
+            tracking, tracking_conf, tracking_vis dictionaries keyed by image id.
+    """
+    tracking_conf_thres = args.tracking_conf
+    keyframe_tracking_conf_thres = args.tracking_conf
+    depth_conf_thres = args.depth_conf
+    processing_window = 2 * args.window_size
+
+    graph = nx.Graph()
     keyframes_connection_dict = {}
-    # scale_per_center_image_dict record the scale of each image after similarity averaging.
     scale_per_center_image_dict = {}
 
-    keyframe_scale_per_center_image_dict = {}
-
-    # TODO: using multi-threading to process each keyframe and its related images
-    # center_img: idx of each keyframe
-    # keypoint_extractor='aliked+sp+sift'
-    # keypoint_extractors = initialize_feature_extractors(
-    #     num_track, extractor_method=keypoint_extractor, device=device
-    # )
-    # query_points = [
-    #     extract_keypoints(
-    #             imgs_origin[anchor_idx].to(device),
-    #             keypoint_extractors, round_keypoints=False
-    #         )/torch.tensor([scale_w, scale_h], device=device)[None, None]
-    #         for anchor_idx in selected_idx
-    #     ]
     for center_img in selected_idx:
+        window_index = matching_dict[center_img]["window_index"]
         idx_in_list = selected_idx.index(center_img)
-        window_index = max(0, (center_img-window_size)//window_size)
-        center_img_window_index = center_img - window_index*window_size
+        center_img_window_index = center_img - window_index * args.window_size
 
-        # find the query points of the center image
         depth_conf_center_img = torch.sigmoid(depth_conf_list[window_index][0, center_img_window_index, ..., 0]) > depth_conf_thres
         center_image_query = sample_coords_weighted(depth_conf_center_img, args.num_points)
-        # center_image_query = query_points[idx_in_list][0].cpu()
-        center_image_query_y = torch.clip(center_image_query.round()[:, 1], min=0, max=h-1).long()
-        center_image_query_x = torch.clip(center_image_query.round()[:, 0], min=0, max=w-1).long()
-        center_image_points = local_points_list[window_index][0, center_img_window_index,center_image_query_y, center_image_query_x]
-        # plot keyframe matching
-        if running_keyframe and plot_matching:
-            if idx_in_list in loop_results:
-                loop_corres_list = loop_results[idx_in_list]
-                idx_in_loop_list = loop_corres_list.index(idx_in_list)
-                assert idx_in_loop_list == 0
-                keyframe_coords = (keyframe_res_dict[idx_in_list]['finer_matching_AB']['warp_AB'][idx_in_loop_list]+1)/2*torch.tensor([w-1, h-1])[None, None, None]
-                keyframe_coords = keyframe_coords[:, center_image_query_y, center_image_query_x]
-                keyframe_conf = keyframe_res_dict[idx_in_list]['finer_matching_AB']['confidence_AB'][idx_in_loop_list][:, center_image_query_y, center_image_query_x].sigmoid()
-                import os
-                os.makedirs(f"{args.save_path}/matches_keyframe", exist_ok=True)
-                for key_frame_idx in range(len(loop_corres_list)):
+        center_image_query_y = torch.clip(center_image_query.round()[:, 1], min=0, max=h - 1).long()
+        center_image_query_x = torch.clip(center_image_query.round()[:, 0], min=0, max=w - 1).long()
+        if args.running_keyframe and args.plot_matching:
+            maybe_plot_keyframe_matches(
+                args,
+                imgs_origin,
+                selected_idx,
+                loop_results,
+                keyframe_res_dict,
+                idx_in_list,
+                center_image_query,
+                center_image_query_y,
+                center_image_query_x,
+                scale_w,
+                scale_h,
+                keyframe_tracking_conf_thres,
+                w,
+                h,
+            )
 
-                    kp1 = []
-                    kp2 = []
-                    valid_point=0
-                    for idx, (x, y) in enumerate(keyframe_coords[key_frame_idx]):
-                        if x >=0 and y >= 0 and keyframe_conf[key_frame_idx, idx, 0]>keyframe_tracking_conf_thres:
-                            # print(matching_dict[center_img]['vis'][0, frame_related][tracking_mask][sorted_indices][idx], conf[0, frame_related][tracking_mask][sorted_indices][idx])
-                            kp1.append(cv2.KeyPoint(float(center_image_query[idx][0])*scale_w, float(center_image_query[idx][1] * scale_h), 0.5))
-                            kp2.append(cv2.KeyPoint(float(x)*scale_w, float(y)* scale_h, 0.5))
-                            valid_point+=1
-                    if valid_point == 0:
-                        # print(f"no refined match for  pair {idx_in_list} <-> {key_frame_idx}")
-                        continue
-                    matches = [cv2.DMatch(i, i, 0) for i in range(valid_point)]
-
-                    output_img = cv2.drawMatches(
-                        (imgs_origin[selected_idx][loop_corres_list[idx_in_loop_list]].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp1,
-                        (imgs_origin[selected_idx][loop_corres_list[key_frame_idx]].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp2,
-                        matches,
-                        None,  # 输出图像（设为 None 自动创建）
-                        flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS  # 不画未匹配的点
-                    )
-                    cv2.imwrite(f"{args.save_path}/matches_keyframe/{idx_in_list}_{loop_corres_list[key_frame_idx]}.jpg", output_img)
-
-
-        # gather the tracking results from center_img to all related images
-        coords = (matching_dict[center_img]['warp']+1)/2*torch.tensor([w-1, h-1])[None, None, None]
+        coords = (matching_dict[center_img]["warp"] + 1) / 2 * torch.tensor([w - 1, h - 1])[None, None, None]
         coords = coords[:, :, center_image_query_y, center_image_query_x]
-        conf = matching_dict[center_img]['conf'][:, :, center_image_query_y, center_image_query_x]
-        # we will filter tracking results by depth confidence (avoid area like sky)
-        depth_conf_center_img_mask = depth_conf_center_img[center_image_query_y,  center_image_query_x]
-        
-        ## colmap
-        center_img_stored_points_number = 0
-        for center_img_keypoint_list in colmap_keypoints_list[center_img]:
-            center_img_stored_points_number += len(center_img_keypoint_list)
-        colmap_keypoints_list[center_img].append(center_image_query)
-        #db.add_keypoints(colmap_image_list[center_img], matching_dict[center_img]['coords'][0, center_img_window_index].numpy())
-        # colmap    
+        conf = matching_dict[center_img]["conf"][:, :, center_image_query_y, center_image_query_x]
+        depth_conf_center_img_mask = depth_conf_center_img[center_image_query_y, center_image_query_x]
 
         depth_scale = {}
         pose_scale = {}
@@ -466,76 +651,12 @@ if __name__ == '__main__':
         tracking_dict = {}
         tracking_conf_dict = {}
         tracking_vis_dict = {}
-        # if idx_in_list in loop_results:
-        #     loop_corres_list = loop_results[idx_in_list]
-        #     idx_in_loop_list = loop_corres_list.index(idx_in_list)
-        #     assert idx_in_loop_list == 0
-        #     keyframe_coords = (keyframe_res_dict[idx_in_list]['finer_matching_AB']['warp_AB'][idx_in_loop_list]+1)/2*torch.tensor([w-1, h-1])[None, None, None]
-        #     keyframe_coords = keyframe_coords[:, center_image_query_y, center_image_query_x]
-        #     keyframe_conf = keyframe_res_dict[idx_in_list]['finer_matching_AB']['confidence_AB'][idx_in_loop_list][:, center_image_query_y, center_image_query_x].sigmoid()
-        #     keyframe_pose_scale_dict = {}
-        #     keyframe_pose_dict = {}
-        #     # debug
-        #     #points_debug = [local_points_list[window_index][0, center_img_window_index]]
 
-        #     # debug
-        #     for keyframe_related in range(1, keyframe_coords.shape[0]):
-        #         keyframe_related_world_idx = selected_idx[loop_corres_list[keyframe_related]]
-        #         keyframe_related_depth = keyframe_res_dict[idx_in_list]['local_points'][0, keyframe_related]
-        #         keyframe_depth_conf = keyframe_res_dict[idx_in_list]['conf'][0, keyframe_related]
-        #         keyframe_related_pose = keyframe_res_dict[idx_in_list]['camera_relative_poses'][0, idx_in_loop_list, keyframe_related]
-
-        #         keyframe_tracks_y = torch.clip(keyframe_coords[keyframe_related].round()[:, 1], min=0, max=h-1).long()
-        #         keyframe_tracks_x = torch.clip(keyframe_coords[keyframe_related].round()[:, 0], min=0, max=w-1).long()
-
-
-        #         keyframe_tracking_mask = keyframe_conf[keyframe_related, :, 0] > tracking_conf_thres
-        #         keyframe_depth_mask = torch.sigmoid(keyframe_depth_conf[keyframe_tracks_y, keyframe_tracks_x, 0]) > depth_conf_thres
-        #         keyframe_tracking_mask = keyframe_tracking_mask & keyframe_depth_mask & depth_conf_center_img_mask
-        #         if sum(keyframe_tracking_mask) < 3:
-        #             keyframe_pose_scale_dict[keyframe_related] = None
-        #             keyframe_pose_dict[keyframe_related] = None
-        #             continue
-        #         sorted_values, sorted_indices = torch.sort(keyframe_conf[keyframe_related, :, 0][keyframe_tracking_mask], descending=True)
-        #         center_image_valid = center_image_points[keyframe_tracking_mask][sorted_indices]
-        #         keyframe_related_depth_valid = keyframe_related_depth[keyframe_tracks_y, keyframe_tracks_x][keyframe_tracking_mask][sorted_indices]
-                
-                
-        #         Rp = torch.einsum("ij, kj -> ki", keyframe_related_pose[:3, :3], keyframe_related_depth_valid)
-        #         A_list = []
-        #         b_list = []
-        #         for j in range(min(50, sum(keyframe_tracking_mask))):
-        #             for k in range(3):
-        #                 A_list.append(torch.tensor([Rp[j, k], keyframe_related_pose[:3, 3][k]] )  )
-        #                 b_list.append(center_image_valid[j, k] )
-        #         A = torch.stack(A_list)
-        #         b = torch.tensor(b_list, dtype=torch.float32).unsqueeze(-1)
-        #         solution = torch.linalg.lstsq(A, b)
-        #         x = solution.solution
-        #         if x[0] <=0 or x[1] <=0:
-        #             x = torch.tensor([1.0, 1.0,])
-        #         keyframe_pose_scale_dict[keyframe_related_world_idx] = x[1].item()
-                
-        #         camera_poses_scaled = keyframe_related_pose.clone()
-        #         camera_poses_scaled[:3, 3] *= x[1].item()
-        #         keyframe_pose_dict[keyframe_related_world_idx] = camera_poses_scaled
-        #         scale_points = keyframe_related_depth.clone()
-        #         scale_points *= x[0].item()
-        #         # points_debug.append(torch.einsum('ij, hwj -> hwi', camera_poses_scaled, homogenize_points(scale_points))[..., :3])
-        #     # write_ply(torch.stack(points_debug).cpu(), imgs[selected_idx][loop_corres_list].permute(0, 2, 3, 1), f"pts_{idx_in_list}.ply")
-        #     keyframe_scale_per_center_image_dict[center_img] = {
-        #             "keyframe_pose_scale_dict": keyframe_pose_scale_dict,
-        #             "keyframe_scaled_pose_dict": keyframe_pose_dict
-        #         }
-            
-
-        # averaging for specific anchor images
         for frame_related in range(coords.shape[1]):
-            frame_related_world_idx = window_size*window_index+frame_related
-            # encouter the center image, just store all the information
+            frame_related_world_idx = args.window_size * window_index + frame_related
             if frame_related == center_img_window_index:
-                depth_scale[frame_related_world_idx] = 1
-                pose_scale[frame_related_world_idx] = 1
+                depth_scale[frame_related_world_idx] = 1.0
+                pose_scale[frame_related_world_idx] = 1.0
                 center_img_relative_pose[frame_related_world_idx] = camera_relative_poses[window_index][0, center_img_window_index, frame_related]
                 depth_related_dict[frame_related_world_idx] = local_points_list[window_index][0, frame_related]
                 depth_conf_dict[frame_related_world_idx] = depth_conf_list[window_index][0, frame_related]
@@ -543,29 +664,23 @@ if __name__ == '__main__':
                 tracking_conf_dict[frame_related_world_idx] = conf[0, frame_related]
                 tracking_vis_dict[frame_related_world_idx] = conf[0, frame_related]
                 continue
-            # if frame_related < processing_window meaning we can use current processing window to query the depth and pose
+
             if frame_related < processing_window:
-                frame_related_depth = local_points_list[window_index][0, frame_related]#  * all_scales[window_index]
+                frame_related_depth = local_points_list[window_index][0, frame_related]
                 depth_conf = depth_conf_list[window_index][0, frame_related]
                 frame_related_pose = camera_relative_poses[window_index][0, center_img_window_index, frame_related].clone()
-                # frame_related_pose[:3, 3] *= all_scales[window_index]
-            # if frame_related >= processing_window meaning we need to query the depth and pose from next processing window
             else:
-                frame_related_depth = local_points_list[window_index+1][0, frame_related-window_size]# * all_scales[window_index+1]
-                depth_conf = depth_conf_list[window_index+1][0, frame_related-window_size]
-                frame_related_pose = camera_relative_poses[window_index+1][0, center_img_window_index-window_size, frame_related-window_size].clone()
-                # frame_related_pose[:3, 3] *= all_scales[window_index+1]
-            
-            # get the tracking results for this frame_related image
-            tracks_y = torch.clip(coords[0, frame_related].round()[:, 1], min=0, max=h-1).long()
-            tracks_x = torch.clip(coords[0, frame_related].round()[:, 0], min=0, max=w-1).long()
+                frame_related_depth = local_points_list[window_index + 1][0, frame_related - args.window_size]
+                depth_conf = depth_conf_list[window_index + 1][0, frame_related - args.window_size]
+                frame_related_pose = camera_relative_poses[window_index + 1][0, center_img_window_index - args.window_size, frame_related - args.window_size].clone()
 
-            # filter tracking results with low confidence
+            tracks_y = torch.clip(coords[0, frame_related].round()[:, 1], min=0, max=h - 1).long()
+            tracks_x = torch.clip(coords[0, frame_related].round()[:, 0], min=0, max=w - 1).long()
+
             tracking_mask = conf[0, frame_related] > tracking_conf_thres
             depth_mask = torch.sigmoid(depth_conf[tracks_y, tracks_x, 0]) > depth_conf_thres
             tracking_mask = tracking_mask & depth_mask & depth_conf_center_img_mask
 
-            # if there is no enough tracking results, we will skip this frame_related image
             if sum(tracking_mask) < 3:
                 depth_scale[frame_related_world_idx] = None
                 pose_scale[frame_related_world_idx] = None
@@ -577,39 +692,14 @@ if __name__ == '__main__':
                 tracking_vis_dict[frame_related_world_idx] = None
                 continue
 
-            
-            # add edge to the graph if there is enough tracking results
-            # there may has multiple edges between two nodes, especially between two keyframes
-            # we will keep the edge with the largest vaild tracking results
-            if G.has_edge(center_img, frame_related_world_idx):
-                if G[center_img][frame_related_world_idx]['weight'] < sum(tracking_mask):
+            if graph.has_edge(center_img, frame_related_world_idx):
+                if graph[center_img][frame_related_world_idx]["weight"] < sum(tracking_mask):
                     keyframes_connection_dict[(frame_related_world_idx, center_img)] = (center_img, frame_related_world_idx)
-                    G.add_edge(center_img, frame_related_world_idx, weight=sum(tracking_mask))
+                    graph.add_edge(center_img, frame_related_world_idx, weight=sum(tracking_mask))
             else:
-                G.add_edge(center_img, frame_related_world_idx, weight=sum(tracking_mask))
+                graph.add_edge(center_img, frame_related_world_idx, weight=sum(tracking_mask))
 
-            # we first use the most confident tracking result to compute the depth scale
-            sorted_values, sorted_indices = torch.sort(conf[0, frame_related][tracking_mask], descending=True)
-            center_image_valid = center_image_points[tracking_mask][sorted_indices]
-            frame_related_depth_valid = frame_related_depth[tracks_y, tracks_x][tracking_mask][sorted_indices]
-
-            # use lsq to solve the depth scale
-            # R @ (s_p * points) + s_t * t = center_points
-            # Rp = torch.einsum("ij, kj -> ki", frame_related_pose[:3, :3], frame_related_depth_valid)
-            # A_list = []
-            # b_list = []
-            # for j in range(min(50, sum(tracking_mask))):
-            #     for k in range(3):
-            #         A_list.append(torch.tensor([Rp[j, k], frame_related_pose[:3, 3][k]] )  )
-            #         b_list.append(center_image_valid[j, k] )
-            # A = torch.stack(A_list)
-            # b = torch.tensor(b_list, dtype=torch.float32).unsqueeze(-1)
-            # solution = torch.linalg.lstsq(A, b)
-            # x = solution.solution
-            # if x[0] <=0 or x[1] <=0:
-            #     x = torch.tensor([1.0, 1.0,])
-
-            # record the results.
+            _, sorted_indices = torch.sort(conf[0, frame_related][tracking_mask], descending=True)
             depth_scale[frame_related_world_idx] = 1.0
             pose_scale[frame_related_world_idx] = 1.0
             center_img_relative_pose[frame_related_world_idx] = frame_related_pose
@@ -618,81 +708,21 @@ if __name__ == '__main__':
             tracking_dict[frame_related_world_idx] = coords[0, frame_related]
             tracking_conf_dict[frame_related_world_idx] = conf[0, frame_related]
             tracking_vis_dict[frame_related_world_idx] = conf[0, frame_related]
-    
 
-            '''
-            Visualize the matches (refined matches and coarse matches seperately)
-            '''
-            if plot_matching:
-                import os
-                os.makedirs(f"{args.save_path}/matches_{center_img}", exist_ok=True)
-                kp1 = []
-                kp2 = []
-                valid_point=0
-                for idx, (x, y) in enumerate(coords[0][frame_related][tracking_mask][sorted_indices]):
-                    if x >=0 and y >= 0 and conf[0, frame_related][tracking_mask][sorted_indices][idx]>tracking_conf_thres:
-                        # print(matching_dict[center_img]['vis'][0, frame_related][tracking_mask][sorted_indices][idx], conf[0, frame_related][tracking_mask][sorted_indices][idx])
-                        kp1.append(cv2.KeyPoint(float(center_image_query[tracking_mask][sorted_indices][idx][0])*scale_w, float(center_image_query[tracking_mask][sorted_indices][idx][1] * scale_h), 0.5))
-                        kp2.append(cv2.KeyPoint(float(x)*scale_w, float(y)* scale_h, 0.5))
-                        valid_point+=1
-                if valid_point == 0:
-                    print(f"no refined match for  pair {center_img} <-> {window_size*window_index+frame_related}")
-                    continue
-                matches = [cv2.DMatch(i, i, 0) for i in range(valid_point)]
-
-                output_img = cv2.drawMatches(
-                    (imgs_origin[center_img].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp1,
-                    (imgs_origin[window_size*window_index+frame_related].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp2,
-                    matches,
-                    None,  # 输出图像（设为 None 自动创建）
-                    flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS  # 不画未匹配的点
+            if args.plot_matching:
+                maybe_plot_window_matches(
+                    args,
+                    imgs,
+                    center_img,
+                    frame_related_world_idx,
+                    coords[0, frame_related],
+                    conf[0, frame_related],
+                    tracking_mask,
+                    sorted_indices,
+                    center_image_query,
+                    tracking_conf_thres,
                 )
-                cv2.imwrite(f"{args.save_path}/matches_{center_img}/{center_img}_fine_matches_{window_size*window_index+frame_related}.jpg", output_img)
 
-            # os.makedirs(f"matches_{center_img}_coarse", exist_ok=True)
-            # kp1 = []
-            # kp2 = []
-            # valid_point=0
-            # coords = matching_dict[center_img]['coords_coarse']
-            # for idx, (x, y) in enumerate(coords[0][frame_related][tracking_mask][sorted_indices]):
-            #     if x >=0 and y >= 0 and conf[0, frame_related][tracking_mask][sorted_indices][idx]>tracking_conf_thres:
-            #         # print(matching_dict[center_img]['vis'][0, frame_related][tracking_mask][sorted_indices][idx], conf[0, frame_related][tracking_mask][sorted_indices][idx])
-            #         kp1.append(cv2.KeyPoint(float(center_image_query[tracking_mask][sorted_indices][idx][0])*scale_w, float(center_image_query[tracking_mask][sorted_indices][idx][1])* scale_h, 0.5))
-            #         kp2.append(cv2.KeyPoint(float(x)*scale_w, float(y)* scale_h, 0.5))
-            #         valid_point+=1
-            # if valid_point == 0:
-            #     print(f"no coarse match for  pair {center_img} <-> {window_size*window_index+frame_related}")
-            #     continue
-            # matches = [cv2.DMatch(i, i, 0) for i in range(valid_point)]
-
-            # output_img = cv2.drawMatches(
-            #     (imgs_origin[center_img].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp1,
-            #     (imgs_origin[window_size*window_index+frame_related].permute(1, 2, 0)*255).to(torch.uint8).cpu().numpy()[..., ::-1], kp2,
-            #     matches,
-            #     None,  # 输出图像（设为 None 自动创建）
-            #     flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS  # 不画未匹配的点
-            # )
-            # cv2.imwrite(f"matches_{center_img}_coarse/{center_img}_matches_{window_size*window_index+frame_related}.jpg", output_img)
-            ### colmap
-            # related_img_stored_points_number = 0
-            # for related_img_keypoint_list in colmap_keypoints_list[frame_related_world_idx]:
-            #     related_img_stored_points_number += len(related_img_keypoint_list)
-            # colmap_keypoints_list[frame_related_world_idx].append(coords[0, frame_related])
-            # valid_idx = torch.arange(coords[0, frame_related].shape[0])[tracking_mask]
-            # matches = torch.stack([
-            #     valid_idx+center_img_stored_points_number,
-            #     valid_idx+related_img_stored_points_number
-            # ], dim=1).numpy()
-            # min_idx = min(colmap_image_list[center_img], colmap_image_list[frame_related_world_idx])
-            # max_idx = max(colmap_image_list[center_img], colmap_image_list[frame_related_world_idx])
-            # if colmap_image_list[center_img] > colmap_image_list[frame_related_world_idx]:
-            #     matches = matches[:, ::-1]
-            # if ((min_idx, max_idx)) not in matches_dict:
-            #     matches_dict[(min_idx, max_idx)] = [matches]
-            # else:
-            #     matches_dict[(min_idx, max_idx)].append(matches)
-
-            ### colmap
         scale_per_center_image_dict[center_img] = {
             "depth_scale": depth_scale,
             "pose_scale": pose_scale,
@@ -702,80 +732,57 @@ if __name__ == '__main__':
             "tracking": tracking_dict,
             "tracking_conf": tracking_conf_dict,
             "tracking_vis": tracking_vis_dict,
-            
         }
 
-        '''
-        save the pointcloud around the center image
-        '''
-        # debug_points_list = []
-        # imgs_list = []
-        # masks_list = []
-        # for key, value in (depth_scale).items():
-        #     if value is None:
-        #         continue
-        #     imgs_list.append(imgs[key])
-        #     scale_points = depth_related_dict[key].clone()
-        #     camera_poses_scaled = center_img_relative_pose[key].clone()
+    return graph, keyframes_connection_dict, scale_per_center_image_dict
 
-        #     scale_points *= depth_scale[key]
-            
-        #     camera_poses_scaled[:3, 3] *= pose_scale[key]
-        #     debug_points_list.append(torch.einsum('ij, hwj -> hwi', camera_poses_scaled, homogenize_points(scale_points))[..., :3])
-        #     masks_list.append(torch.sigmoid(depth_conf_dict[key][..., 0]) > depth_conf_thres)
-        # masks = torch.stack(masks_list)
-        # non_edge = ~depth_edge(torch.stack(debug_points_list)[..., 2], rtol=0.03)
-        # masks = masks & non_edge
-        # masks = masks[..., None].repeat(1, 1, 1, 3)
-        # write_ply(torch.stack(debug_points_list).cpu()[masks], torch.stack(imgs_list).permute(0, 2, 3, 1)[masks], f"pts_{center_img}.ply", downsample_ratio=20/len(imgs))
-    # for view_idx, keypoints_single_view in enumerate(colmap_keypoints_list):
-    #     db.add_keypoints(colmap_image_list[view_idx], torch.cat(keypoints_single_view).numpy())
-    # for match_idx, matches_single_pair in matches_dict.items():
-    #     db.add_matches(match_idx[0], match_idx[1], np.concatenate(matches_single_pair))
-    #     db.add_two_view_geometry(
-    #         match_idx[0],
-    #         match_idx[1],
-    #         np.concatenate(matches_single_pair)
-    #     )
-    # db.commit()
 
-    # perform global similarty averaging
-    # A_list = []
-    # b_list = []
-    # for start_idx, center_img in enumerate(selected_idx):
-    #     for corres_center_img in selected_idx[start_idx+1:]:
-    #         if corres_center_img in scale_per_center_image_dict[center_img]['pose_scale'] and \
-    #             scale_per_center_image_dict[center_img]['pose_scale'][corres_center_img] != None and \
-    #             center_img in scale_per_center_image_dict[corres_center_img]['pose_scale'] and \
-    #             scale_per_center_image_dict[corres_center_img]['pose_scale'][center_img] != None:
-    #             # print(center_img, corres_center_img)
-    #             S_ij = abs(scale_per_center_image_dict[corres_center_img]['pose_scale'][center_img] / scale_per_center_image_dict[center_img]['pose_scale'][corres_center_img])
-    #             i_index = selected_idx.index(center_img)
-    #             j_index = selected_idx.index(corres_center_img)
-    #             a_ = torch.zeros(len(selected_idx), dtype=torch.float32)
-    #             a_[i_index] = 1
-    #             a_[j_index] = -1
-    #             A_list.append(a_)
-    #             b_list.append(np.log(S_ij))
-    # A = torch.stack(A_list)
-    # b = torch.tensor(b_list, dtype=torch.float32).unsqueeze(-1)
-    # solution = torch.linalg.lstsq(A, b)
-    # x = solution.solution
-    final_scale = {}
+def run_post_optimization(
+    args: argparse.Namespace,
+    imgs: Tensor,
+    image_path_list,
+    matching_dict,
+    local_points_list,
+    camera_relative_poses,
+    depth_conf_list,
+    result_intrinsic: Tensor,
+    selected_idx,
+    loop_results,
+    keyframe_res_dict,
+    graph,
+    keyframes_connection_dict,
+    scale_per_center_image_dict,
+    scale_w: float,
+    scale_h: float,
+):
+    """Run rotation averaging, global positioning, and bundle adjustment.
 
-    # for i in range(len(x)):
-    #     final_scale[selected_idx[i]] = torch.exp(x[i]).item()
-    for i in range(len(selected_idx)):
-        final_scale[selected_idx[i]] = 1.0
-
-    # perform rotation averaging and global position and bundle adjustment
-    del modelX, resX, dino_v2_model, loop_detector, selected_imgs
-    torch.cuda.empty_cache()
+    Inputs:
+        args: argparse.Namespace with output path and thresholds.
+        imgs: Tensor[N, 3, H, W].
+        image_path_list: list[str] length N.
+        matching_dict: keyframe match cache.
+        local_points_list: list[Tensor[1, T, H, W, 3]].
+        camera_relative_poses: list[Tensor[1, T, T, 4, 4]], retained for API context.
+        depth_conf_list: list[Tensor[1, T, H, W, 1]].
+        result_intrinsic: Tensor[N, 3, 3] normalized intrinsics.
+        selected_idx: list[int] global keyframe ids.
+        loop_results: dict[int, list[int]], indices into selected_idx.
+        keyframe_res_dict: optional loop inference outputs.
+        graph: networkx.Graph from build_pose_graph.
+        keyframes_connection_dict: duplicate edge orientation hints.
+        scale_per_center_image_dict: per-center relative data cache.
+        scale_w/scale_h: float network-to-original pixel scale.
+    Outputs:
+        None. Writes poses, intrinsics, distortion, and point clouds to save_path.
+    """
+    final_scale = {idx: 1.0 for idx in selected_idx}
     os.makedirs(args.save_path, exist_ok=True)
+
     rotation_estimator = PostOptimization(scale_per_center_image_dict)
     rotation_estimator.EstimateRotations(
-        G,
-        N,
+        graph,
+        imgs.shape[0],
         selected_idx,
         local_points_list,
         depth_conf_list,
@@ -785,64 +792,137 @@ if __name__ == '__main__':
         loop_results,
         args.save_path,
     )
-    del depth_conf_list, local_points_list, final_scale, scale_per_center_image_dict
-    torch.cuda.empty_cache()
+
     if args.coarse_loop:
         rotation_estimator.coarse_loop(
             matching_dict,
-            tracking_conf_thres, vis_thres, depth_conf_thres,
+            args.tracking_conf,
+            0.05,
+            args.depth_conf,
             keyframe_res_dict,
             loop_results,
             selected_idx,
-            window_size,
-            args.pgo_noise,
+            args.window_size,
+            pgo_noise=args.pgo_noise,
         )
         torch.cuda.empty_cache()
 
     rotation_estimator.global_positioning(
         matching_dict,
-        scale_w, scale_h,
-        tracking_conf_thres, vis_thres, depth_conf_thres,
-        window_size,
+        scale_w,
+        scale_h,
+        args.tracking_conf,
+        0.05,
+        args.depth_conf,
+        args.window_size,
         result_intrinsic,
         keyframe_res_dict,
         loop_results,
         selected_idx,
         imgs,
-        args.save_path
-    )  
-    del keyframe_res_dict
+        args.save_path,
+        skip_gp=False,
+        loop_gp_weight=args.loop_gp_weight,
+    )
     torch.cuda.empty_cache()
     rotation_estimator.BA_iteration(
         args.save_path,
         save_dense=args.save_dense,
-        imgs = imgs,
-        shared_intrinsics=single_intrinsic
-
+        imgs=imgs,
+        shared_intrinsics=True,
+        loop_ba_weight=args.loop_ba_weight,
     )
-    # triangulate_res = []
-    # res_K = rotation_estimator.intrinsics
-    # w2c = rotation_estimator.extrinsic_estimated
-    # c2w = torch.inverse(w2c)
-    # res_K[:, 0]/= scale_w
-    # res_K[:, 1]/= scale_h
-    # for center_img in selected_idx:
-    #     window_index = max(0, (center_img-window_size)//window_size)
-    #     window_start = window_size*window_index
-    #     matching_res = ((matching_dict[center_img]['warp']+1)/2*torch.tensor([w-1, h-1])[None, None, None])[0]
-    #     window_end = window_start+matching_res.shape[0]
-        
-    #     triangulate_res.append(
-    #         triangulate_per_candidate(
-    #             matching_res[1:],
-    #             matching_dict[center_img]['conf'][0, 1:],
-    #             c2w[window_start],
-    #             c2w[window_start+1:window_end],
-    #             res_K[window_start],
-    #             res_K[window_start+1:window_end],
-    #             rotation_estimator.distorction_coeffs[0],
-    #             reproj_th=10
-    #         )
-    #     )
-        
-    pass
+
+    if args.save_tum_pose:
+        timestamp = [float(os.path.splitext(os.path.basename(path))[0]) for path in image_path_list]
+        save_tum_txt(
+            rotation_estimator.extrinsic_estimated,
+            timestamp,
+            os.path.join(args.save_path, "poses_final_tum.txt"),
+            invert_pose=True,
+        )
+
+
+def main() -> None:
+    """Run the full dynamic-keyframe reconstruction pipeline.
+
+    Inputs:
+        CLI arguments from build_parser().
+    Outputs:
+        None. Saves reconstruction artifacts under args.save_path.
+    """
+    parser = build_parser()
+    args = parser.parse_args()
+    configure_runtime(args)
+
+    device = torch.device(args.device)
+    model = load_model(args, device)
+    
+    imgs, imgs_origin, image_path_list = load_inputs(args, device)
+    num_images, _, h, w = imgs.shape
+    h_origin, w_origin = imgs_origin.shape[-2:]
+    scale_w = w_origin / w
+    scale_h = h_origin / h
+    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+
+    (
+        matching_dict,
+        local_points_list,
+        camera_relative_poses,
+        depth_conf_list,
+        intrinsic_normalized_list,
+        selected_idx,
+    ) = run_window_inference(model, imgs, args, dtype, device)
+
+    result_intrinsic = average_intrinsics(intrinsic_normalized_list, num_images, args.window_size)
+    print("length of selected idx: ", len(selected_idx))
+    loop_detector = load_loop_detector(args.loop_conf)
+    loop_detector.extract_descriptors_img(imgs_origin[selected_idx])
+    loop_detector.find_loop_closures()
+    loop_results = get_special_sorted_adjacency(loop_detector.loop_closures)
+    keyframe_res_dict = {}
+    if args.running_keyframe:
+        keyframe_res_dict = run_keyframe_loop_inference(model, imgs, selected_idx, loop_results, dtype)
+
+    graph, keyframes_connection_dict, scale_per_center_image_dict = build_pose_graph(
+        args,
+        imgs,
+        imgs_origin,
+        matching_dict,
+        local_points_list,
+        camera_relative_poses,
+        depth_conf_list,
+        selected_idx,
+        loop_results,
+        keyframe_res_dict,
+        scale_w,
+        scale_h,
+        h,
+        w,
+    )
+
+    del loop_detector
+    torch.cuda.empty_cache()
+
+    run_post_optimization(
+        args,
+        imgs,
+        image_path_list,
+        matching_dict,
+        local_points_list,
+        camera_relative_poses,
+        depth_conf_list,
+        result_intrinsic,
+        selected_idx,
+        loop_results,
+        keyframe_res_dict,
+        graph,
+        keyframes_connection_dict,
+        scale_per_center_image_dict,
+        scale_w,
+        scale_h,
+    )
+
+
+if __name__ == "__main__":
+    main()
