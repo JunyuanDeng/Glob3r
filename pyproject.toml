@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10.0"
 dependencies = [
     "safetensors",
+    "scipy",
+    "sklearn",
+    "einops",
 ]
 
 # Setuptools configuration
