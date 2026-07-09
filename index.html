@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta
+      name="description"
+      content="Glob3R: Global Structure-from-Motion with 3D Foundation Models."
+    >
+    <title>Glob3R | Global Structure-from-Motion with 3D Foundation Models</title>
+    <link rel="stylesheet" href="assets/styles.css">
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="#top" aria-label="Glob3R home">Glob3R</a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#demos">Demos</a>
+        <a href="#pipeline">Pipeline</a>
+        <a href="#">Paper</a>
+      </nav>
+    </header>
+
+    <main id="top">
+      <section class="hero" aria-labelledby="hero-title">
+        <video class="hero-video" autoplay muted loop playsinline preload="metadata">
+          <source src="demo_video/small.mp4" type="video/mp4">
+        </video>
+        <div class="hero-scrim" aria-hidden="true"></div>
+        <div class="hero-copy">
+          <p class="eyebrow">Global SfM-style reconstruction</p>
+          <h1 id="hero-title">Glob3R</h1>
+          <p class="subtitle">
+            Global Structure-from-Motion with 3D foundation models, turning
+            feed-forward geometric predictions into optimizable multi-view constraints.
+          </p>
+          <div class="hero-actions" aria-label="Project links">
+            <div class="hero-action-group">
+              <a class="button button-secondary" href="#" aria-label="Paper coming soon">
+                <img class="arxiv-logo" src="assets/arxiv-logo-light.svg" alt="" aria-hidden="true">
+                <span>Paper</span>
+              </a>
+            </div>
+            <div class="hero-action-group">
+              <a class="button button-secondary" href="#" aria-label="Code coming soon">
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path
+                    d="M12 2C6.5 2 2 6.6 2 12.2c0 4.5 2.9 8.3 6.9 9.7.5.1.7-.2.7-.5v-1.8c-2.8.6-3.4-1.2-3.4-1.2-.5-1.1-1.1-1.4-1.1-1.4-.9-.6.1-.6.1-.6 1 .1 1.5 1.1 1.5 1.1.9 1.5 2.3 1.1 2.9.8.1-.7.3-1.1.6-1.4-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.3-.4-1.3.1-2.7 0 0 .8-.3 2.8 1 .8-.2 1.7-.3 2.5-.3s1.7.1 2.5.3c1.9-1.3 2.8-1 2.8-1 .5 1.4.2 2.4.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.4 4.8-4.6 5 .4.3.7.9.7 1.8v2.7c0 .3.2.6.7.5 4-1.4 6.8-5.2 6.8-9.7C22 6.6 17.5 2 12 2Z"
+                  ></path>
+                </svg>
+                <span>Code (coming soon)</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section demos-section" id="demos" aria-labelledby="demos-title">
+        <div class="section-heading">
+          <p class="eyebrow">Demo videos</p>
+          <h2 id="demos-title">Qualitative results and process visualizations.</h2>
+        </div>
+        <div class="video-grid">
+          <article class="video-card">
+            <video controls playsinline preload="metadata">
+              <source src="demo_video/big.mp4" type="video/mp4">
+            </video>
+            <div class="video-copy">
+              <h3>Large-scene reconstruction</h3>
+              <p>Global alignment and dense geometry over a wide scene.</p>
+            </div>
+          </article>
+          <article class="video-card">
+            <video controls playsinline preload="metadata">
+              <source src="demo_video/small.mp4" type="video/mp4">
+            </video>
+            <div class="video-copy">
+              <h3>Compact-scene reconstruction</h3>
+              <p>Stable camera motion and dense structure in a smaller capture.</p>
+            </div>
+          </article>
+          <article class="video-card">
+            <video controls playsinline preload="metadata">
+              <source src="demo_video/opt_process_video.mp4" type="video/mp4">
+            </video>
+            <div class="video-copy">
+              <h3>Optimization process</h3>
+              <p>Visualizing how initialization becomes a refined global reconstruction.</p>
+            </div>
+          </article>
+          <article class="video-card">
+            <video controls playsinline preload="metadata">
+              <source src="demo_video/nvs.mp4" type="video/mp4">
+              <a href="demo_video/nvs.mp4">Open the Novel-view synthesis video</a>
+            </video>
+            <div class="video-copy">
+              <h3>Novel-view synthesis</h3>
+              <p>Refined camera poses improve downstream rendering quality.</p>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="section pipeline-section" id="pipeline" aria-labelledby="pipeline-title">
+        <div class="section-heading">
+          <p class="eyebrow">Pipeline</p>
+          <h2 id="pipeline-title">Dense tracks, global association, and SfM refinement.</h2>
+          <p>
+            Given an ordered sequence or retrieval-based pseudo-sequence, Glob3R predicts
+            local geometric priors and dense warps inside overlapping windows. Reliable
+            tracks are merged into a global association graph before rotation averaging,
+            translation averaging, bundle adjustment, and dense reconstruction.
+          </p>
+        </div>
+        <figure class="pipeline-figure">
+          <img
+            src="assets/pipeline.png"
+            alt="Glob3R pipeline showing Pi3X geometric prediction, keyframe selection, dense matching, track generation, motion averaging, bundle adjustment, and dense reconstruction."
+          >
+          <figcaption>
+            Pipeline rendered from the project figure. Local predictions are converted
+            into sparse multi-view tracks, then optimized globally.
+          </figcaption>
+        </figure>
+      </section>
+
+      <section class="section citation-section" aria-labelledby="citation-title">
+        <div class="section-heading">
+          <p class="eyebrow">Citation</p>
+          <h2 id="citation-title">BibTeX</h2>
+        </div>
+        <div class="bibtex-block" aria-label="BibTeX citation">
+          <pre><code>@article{glob3r2026,
+  title={Glob3R: Global Structure-from-Motion with 3D Foundation Models},
+  author={Anonymous Authors},
+  journal={arXiv preprint arXiv:2508.17972},
+  year={2026}
+}</code></pre>
+        </div>
+      </section>
+
+    </main>
+
+    <footer class="footer">
+      <p>Glob3R: Global Structure-from-Motion with 3D Foundation Models.</p>
+      <a href="#top">Back to top</a>
+    </footer>
+  </body>
+</html>
