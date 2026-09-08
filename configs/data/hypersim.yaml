@@ -1,0 +1,67 @@
+# @package _global_
+
+data:
+  train:
+    num_workers: 4
+    shuffle: true
+    drop_last: true
+    pin_mem: true
+    sampler_seed: 0
+    aug_seed: 42
+    dataset: "447000 @ HypersimDataset(data_root='/mnt/jfs-hdd/dataset/processed/hypersim/512_center_crop', split='train', eval_scene_count=10, split_seed=42, samples_per_scene=100, top_k=64, common_config=common_config, aug_seed=aug_seed)"
+    common_config: &common_config
+      random_rank: true
+      fix_img_num: 2
+      fix_aspect_ratio: 1.0
+      load_track: false
+      track_num: 0
+      training: true
+      inside_random: true
+      img_size: 224
+      patch_size: 14
+      rescale: true
+      rescale_aug: false
+      landscape_check: true
+      debug: false
+      get_nearby: true
+      load_depth: true
+      img_nums: [2, 2]
+      allow_duplicate_img: true
+      repeat_batch: false
+      recent_buffer_size: 10000
+      augs:
+        cojitter: true
+        cojitter_ratio: 0.3
+        scales: null
+        aspects: [1.0, 1.0]
+        color_jitter:
+          brightness: 0.5
+          contrast: 0.5
+          saturation: 0.5
+          hue: 0.1
+          p: 0.9
+        gray_scale: true
+        gau_blur: false
+
+  test:
+    num_workers: 2
+    shuffle: true
+    drop_last: true
+    pin_mem: true
+    sampler_seed: 37
+    aug_seed: 666
+    dataset: "1000 @ HypersimDataset(data_root='/mnt/jfs-hdd/dataset/processed/hypersim/512_center_crop', split='eval', eval_scene_count=10, split_seed=42, samples_per_scene=100, top_k=64, common_config=common_config, aug_seed=aug_seed)"
+    common_config:
+      <<: *common_config
+      random_rank: false
+      training: false
+      rescale_aug: false
+      recent_buffer_size: 1000000
+      augs:
+        cojitter: false
+        cojitter_ratio: 0.0
+        scales: null
+        aspects: [1.0, 1.0]
+        color_jitter: null
+        gray_scale: false
+        gau_blur: false

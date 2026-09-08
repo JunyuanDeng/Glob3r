@@ -457,6 +457,16 @@ class RoMav2CoarseLoss(nn.Module):
         pred_warp = pred_dict["warp_AB"].reshape(-1, H_pred, W_pred, 2)
         warp_mask = (gt_confs_low > 0.999) & (gt_masks_low > 0.999)
         loss_warp = self.robust_regression_loss(pred_warp, gt_warps_low, warp_mask)
+
+        # Evaluation-only endpoint error in target-image pixels. Both tensors are
+        # normalized target coordinates, so no scale/pose alignment is applied.
+        # Use exactly the same covisible and data-valid mask as L_warp.
+        warp_delta_px = pred_warp.detach() - gt_warps_low.detach()
+        warp_delta_px[..., 0] *= max(W_orig - 1, 1) / 2.0
+        warp_delta_px[..., 1] *= max(H_orig - 1, 1) / 2.0
+        endpoint_error_px = torch.linalg.vector_norm(warp_delta_px, dim=-1)
+        epe_sum_px = endpoint_error_px[warp_mask].sum()
+        epe_valid = warp_mask.sum()
         # ---------------------------------------------------------
         # 3. L_overlap (置信度损失) - 像素级别
         # ---------------------------------------------------------
@@ -473,7 +483,9 @@ class RoMav2CoarseLoss(nn.Module):
             "coarse_total_loss": total_loss,
             "coarse_loss_nll": loss_nll,
             "coarse_loss_warp": loss_warp,
-            "coarse_loss_overlap": loss_overlap
+            "coarse_loss_overlap": loss_overlap,
+            "coarse_epe_sum_px": epe_sum_px,
+            "coarse_epe_valid": epe_valid,
         }
 
 

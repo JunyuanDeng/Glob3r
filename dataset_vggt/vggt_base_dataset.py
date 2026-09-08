@@ -9,6 +9,7 @@ import random
 import torch.distributed as dist
 import torch.nn.functional as F
 from torchvision.utils import save_image
+import os
 
 from .util import *
 from .easy_dataset import EasyDataset
@@ -107,6 +108,7 @@ class Vggt_BaseDataset (EasyDataset):
         self.rescale = common_config.rescale
         self.rescale_aug = common_config.rescale_aug
         self.landscape_check = common_config.landscape_check
+        self.debug = bool(common_config.get("debug", False))
 
         #!hjr --------------------- Inherit from Dust3R ---------------------
         self.seed = aug_seed
@@ -230,19 +232,17 @@ class Vggt_BaseDataset (EasyDataset):
             camera_extrinsics,
             [(0,i) for i in range(1, len(depthmap))])
 
-        warped_res = F.grid_sample(
-            img[1:],                      # [N,3,Hb,Wb]
-            warp,                        # [N,Ha,Wa,2]  (normalized)
-            mode="bilinear",
-            padding_mode="zeros",        # 越界填0；也可以 "border"
-            align_corners=False
-        )
-        warped_res[warp_conf.unsqueeze(1).repeat(1, 3, 1, 1)<0.5] = 0
-        warped_res[warp_mask.unsqueeze(1).repeat(1, 3, 1, 1)<0.5] = 0
-        save_image(img, f"warp_res/{self.dataset_label}_{idx:010d}_img.png")
-        save_image(torch.cat([img[0:1], warped_res]), f"warp_res/{self.dataset_label}_{idx:010d}_img_warp.png")
-        save_image(torch.cat([torch.ones((1, img.shape[-2], img.shape[-1])), warp_conf]).unsqueeze(1), f"warp_res/{self.dataset_label}_{idx:010d}_img_warp_conf.png")
-        save_image(torch.cat([torch.ones((1, img.shape[-2], img.shape[-1])), warp_mask]).unsqueeze(1), f"warp_res/{self.dataset_label}_{idx:010d}_img_warp_mask.png")
+        if self.debug:
+            os.makedirs("warp_res", exist_ok=True)
+            warped_res = F.grid_sample(
+                img[1:], warp, mode="bilinear", padding_mode="zeros", align_corners=False
+            )
+            warped_res[warp_conf.unsqueeze(1).repeat(1, 3, 1, 1)<0.5] = 0
+            warped_res[warp_mask.unsqueeze(1).repeat(1, 3, 1, 1)<0.5] = 0
+            save_image(img, f"warp_res/{self.dataset_label}_{idx:010d}_img.png")
+            save_image(torch.cat([img[0:1], warped_res]), f"warp_res/{self.dataset_label}_{idx:010d}_img_warp.png")
+            save_image(torch.cat([torch.ones((1, img.shape[-2], img.shape[-1])), warp_conf]).unsqueeze(1), f"warp_res/{self.dataset_label}_{idx:010d}_img_warp_conf.png")
+            save_image(torch.cat([torch.ones((1, img.shape[-2], img.shape[-1])), warp_mask]).unsqueeze(1), f"warp_res/{self.dataset_label}_{idx:010d}_img_warp_mask.png")
 
 
         return dict(

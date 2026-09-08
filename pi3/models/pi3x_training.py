@@ -262,7 +262,17 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
                 self.match_head.load_state_dict(coarse_ckpt['match_head'])
                 self.match_decoder.load_state_dict(coarse_ckpt['match_decoder'])
             if not train_all:
-                freeze_all_params([self.encoder, self.decoder, self.point_decoder, self.point_head, self.camera_decoder,  self.conf_head, self.camera_head, self.register_token, self.metric_token, self.metric_head, self.conf_decoder, self.metric_decoder, self.match_decoder])
+                frozen_modules = [self.encoder, self.decoder, self.point_decoder, self.point_head, self.camera_decoder, self.conf_head, self.camera_head, self.register_token, self.metric_token, self.metric_head, self.conf_decoder, self.metric_decoder]
+                # A supplied coarse checkpoint is refined by training match_head
+                # only, matching the original behavior. Without one, the
+                # official Pi3X checkpoint has no matcher weights, so keeping a
+                # randomly initialized match_decoder frozen would make training
+                # invalid; train the native decoder and head from scratch.
+                if coarse_matching_ckpt:
+                    frozen_modules.append(self.match_decoder)
+                else:
+                    print("[Pi3] No coarse matcher checkpoint; match_decoder and match_head remain trainable")
+                freeze_all_params(frozen_modules)
         self.fine_matching = fine_matching
         if fine_matching:
             self.refiner_features = FineFeatures(FineFeatures.Cfg())
@@ -282,8 +292,20 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
             else:
                 checkpoint = torch.load(ckpt, weights_only=False, map_location='cpu')
 
+            model_keys = set(self.state_dict())
+            checkpoint_keys = set(checkpoint)
             res = self.load_state_dict(checkpoint, strict=False)
-            print(f'[Pi3] Load checkpoints from {ckpt}: {res}')
+            load_report = {
+                "checkpoint": ckpt,
+                "model_keys": len(model_keys),
+                "checkpoint_keys": len(checkpoint_keys),
+                "matched_keys": len(model_keys & checkpoint_keys),
+                "missing_keys_count": len(res.missing_keys),
+                "missing_keys": list(res.missing_keys),
+                "unexpected_keys_count": len(res.unexpected_keys),
+                "unexpected_keys": list(res.unexpected_keys),
+            }
+            print(f'[Pi3] Checkpoint load report: {load_report}')
 
             del checkpoint
             torch.cuda.empty_cache()

@@ -6,6 +6,7 @@ import hydra
 from datasets.base.base_dataset import sample_resolutions, unified_collate_fn
 from datasets.base.batched_sampler import DynamicBatchSampler, DynamicDistributedSampler
 from dataset_vggt.vggt_base_dataset import Vggt_BaseDataset
+from dataset_vggt.hypersim_dataset import HypersimDataset
 
 __HIGH_QUALITY_DATASETS__ = ['ase', 'BlinkVision', 'Game', 'GameNew', 'DynamicStereo', 'FlyingThings3D', 'GTA-sfm', 'Hypersim', 'MatrixCity', 'MidAir', 'Monkaa', 'PointOdyssey', 'Sintel', 'Spring', 'TarTanAir', 'Unreal4k', 'VirtualKitti', 'Habitat', 'MVS_Syn', 'Vkitti']
 __MIDDLE_QUALITY_DATASETS__ = ['BlendedMVG', 'BlendedMVS', 'DTU', 'ETH3D', 'ScanNet', 'Scannetpp', 'Taskonomy', 'DL3DV']

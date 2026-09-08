@@ -90,6 +90,16 @@ class Pi3Trainer(BaseTrainer):
         else:
             loss, details = self.test_loss(output, batch)
 
+        # EPE is a metric, not an optimization term. Sum endpoint errors and
+        # valid-point counts across ranks before computing the logged mean.
+        if "coarse_epe_sum_px" in details:
+            epe_stats = torch.stack(
+                [details.pop("coarse_epe_sum_px"), details.pop("coarse_epe_valid").to(loss.dtype)]
+            )
+            epe_stats = self.accelerator.reduce(epe_stats, reduction="sum")
+            details["coarse_epe_px"] = (epe_stats[0] / epe_stats[1].clamp_min(1)).item()
+            details["coarse_epe_valid"] = int(epe_stats[1].item())
+
         return EasyDict(
             loss=loss,
             **details

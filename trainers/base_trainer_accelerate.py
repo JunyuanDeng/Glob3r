@@ -290,9 +290,11 @@ class BaseTrainer:
 
         self.log_info(f"Start validation for epoch {epoch}")
         with torch.no_grad():
-            for batch in metric_logger.log_every(
+            for val_it, batch in enumerate(metric_logger.log_every(
                 self.test_loader, self.cfg.train.print_freq, header
-            ):
+            )):
+                if val_it >= self.iters_per_test:
+                    break
                 # batch = move_to_device(batch, self.accelerator.device)
                 batch = merge_dicts(batch)
                 # Forward pass
@@ -618,7 +620,7 @@ class BaseTrainer:
                 # os.path.join(self.cfg.log.ckpt_dir, path)
                 path
             )
-            start_epoch = int(path.split("checkpoint_")[-1])
+            start_epoch = int(path.split("checkpoint_")[-1]) + 1
 
         return start_epoch
 

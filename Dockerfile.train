@@ -1,0 +1,15 @@
+FROM g3s9-glob3r:8fa37fc-r2
+
+RUN pip install --no-cache-dir \
+    colorlog==6.9.0 \
+    easydict==1.13 \
+    h5py==3.14.0 \
+    hydra-colorlog==1.2.0 \
+    matplotlib==3.10.6 \
+    pandas==2.3.2 \
+    prettytable==3.16.0 \
+    rich==15.0.0 \
+    tensorboard==2.20.0 \
+    transformers==4.56.2
+
+WORKDIR /workspace/glob3r

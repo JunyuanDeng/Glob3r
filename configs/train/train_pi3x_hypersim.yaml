@@ -1,0 +1,40 @@
+# @package _global_
+
+trainer: trainers.pi3_trainer.Pi3Trainer
+
+train:
+  num_epoch: 1
+  iters_per_epoch: 100000
+  max_img_per_gpu: 2
+  gradient_accumulation_steps: 1
+  model_dtype: bf16
+  optimizer:
+    lr: 1e-4
+
+test:
+  iters_per_test: 100
+
+model:
+  ckpt: /mnt/jfs-hdd/algo/g3s9/Pi3X/model.safetensors
+  coarse_matching: true
+  coarse_matching_ckpt: null
+  fine_matching: false
+  fine_matching_ckpt: null
+  use_multimodal: false
+  geo_prediction: false
+  train_all: false
+
+loss:
+  train_loss:
+    coarse_matching: true
+    fine_matching: false
+    geo_prediction: false
+    train_conf: false
+  test_loss:
+    coarse_matching: true
+    fine_matching: false
+    geo_prediction: false
+    train_conf: false
+
+log:
+  ckpt_interval: 1
