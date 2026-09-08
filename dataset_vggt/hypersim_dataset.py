@@ -8,6 +8,7 @@ import os.path as osp
 from functools import lru_cache
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -27,6 +28,94 @@ def _load_depth(path: Path) -> np.ndarray:
     else:
         depth = np.asarray(loaded, dtype=np.float32)
     return np.where(np.isfinite(depth) & (depth > 0), depth, 0).astype(np.float32)
+
+
+@lru_cache(maxsize=64)
+def _rectification_maps(height: int, width: int, intrinsic_key: tuple[float, ...]):
+    """Build the inverse-warp map from a zero-skew canvas to the source image."""
+    intrinsic = np.asarray(intrinsic_key, dtype=np.float64).reshape(3, 3)
+    rectified_intrinsic = intrinsic.copy()
+    rectified_intrinsic[0, 1] = 0.0
+    rectified_intrinsic[1, 0] = 0.0
+
+    rectified_to_source = intrinsic @ np.linalg.inv(rectified_intrinsic)
+    yy, xx = np.meshgrid(
+        np.arange(height, dtype=np.float64),
+        np.arange(width, dtype=np.float64),
+        indexing="ij",
+    )
+    pixels = np.stack((xx, yy, np.ones_like(xx)), axis=0).reshape(3, -1)
+    source_h = rectified_to_source @ pixels
+    source_x = (source_h[0] / source_h[2]).reshape(height, width).astype(np.float32)
+    source_y = (source_h[1] / source_h[2]).reshape(height, width).astype(np.float32)
+    in_bounds = (
+        np.isfinite(source_x)
+        & np.isfinite(source_y)
+        & (source_x >= 0.0)
+        & (source_x <= width - 1)
+        & (source_y >= 0.0)
+        & (source_y <= height - 1)
+    )
+    return source_x, source_y, in_bounds, rectified_intrinsic.astype(np.float32)
+
+
+def rectify_skewed_intrinsics(
+    image: np.ndarray,
+    depth: np.ndarray,
+    intrinsic: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Rectify K skew while preserving camera rays and camera-Z depth.
+
+    RGB uses bilinear sampling. Depth and its validity mask use the identical
+    coordinate map with nearest-neighbour sampling, which avoids mixing depths
+    across discontinuities. Pixels mapped outside the source canvas are invalid.
+    """
+    if image.shape[:2] != depth.shape:
+        raise ValueError("RGB and depth must have the same height and width")
+    if intrinsic.shape != (3, 3):
+        raise ValueError("intrinsic must have shape (3, 3)")
+
+    clean_depth = np.where(np.isfinite(depth) & (depth > 0), depth, 0).astype(np.float32)
+    source_valid = clean_depth > 0
+    intrinsic = intrinsic.astype(np.float32, copy=True)
+
+    # Preserve zero-skew samples byte-for-byte apart from the existing invalid
+    # depth cleanup. This is both faster and a strict regression guarantee.
+    if intrinsic[0, 1] == 0.0 and intrinsic[1, 0] == 0.0:
+        return image, clean_depth, intrinsic, source_valid
+
+    height, width = depth.shape
+    map_x, map_y, geometric_valid, rectified_intrinsic = _rectification_maps(
+        height, width, tuple(float(x) for x in intrinsic.reshape(-1))
+    )
+    rectified_image = cv2.remap(
+        image,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    rectified_depth = cv2.remap(
+        clean_depth,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    rectified_source_valid = cv2.remap(
+        source_valid.astype(np.uint8),
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    ).astype(bool)
+    rectified_valid = geometric_valid & rectified_source_valid
+    rectified_depth[~rectified_valid] = 0.0
+    rectified_image[~geometric_valid] = 0
+    return rectified_image, rectified_depth, rectified_intrinsic.copy(), rectified_valid
 
 
 class HypersimDataset(Vggt_BaseDataset):
@@ -160,12 +249,16 @@ class HypersimDataset(Vggt_BaseDataset):
             depth = _load_depth(depth_path)
             if image.shape[:2] != depth.shape:
                 raise ValueError(f"RGB/depth size mismatch for {frame['frame_id']}")
+            image, depth, intrinsic, rectified_valid = rectify_skewed_intrinsics(
+                image, depth, intrinsics[frame_index]
+            )
             views.append(
                 dict(
                     img=image,
                     depthmap=depth,
                     camera_pose=world_to_camera[frame_index, :3],
-                    camera_intrinsics=intrinsics[frame_index],
+                    camera_intrinsics=intrinsic,
+                    rectified_valid_mask=rectified_valid,
                     original_size=np.asarray(depth.shape, dtype=np.int32),
                     label=osp.relpath(color_path, self.root),
                     instance=frame["frame_id"],

@@ -13,6 +13,21 @@ the original resize/crop path. The split is scene-disjoint: SHA256 of
 `42:<scene-id>` chooses 10 evaluation scenes and the remaining 447 training
 scenes.
 
+Seven processed scenes store a non-zero intrinsic skew directly in
+`pose.npz`. The adapter rectifies these frames onto a zero-skew canvas with
+the inverse map `p_source ~ K_source @ inv(K_rectified) @ p_rectified`. RGB is
+sampled bilinearly; camera-Z depth and its validity mask use the same map with
+nearest-neighbour sampling so depth discontinuities are not blended. Pixels
+mapping outside the source canvas are invalid and have zero depth. Frames
+whose stored intrinsics already have zero skew take a strict identity path.
+
+Audit the rectification and persisted optimizer update count with:
+
+```bash
+python scripts/audit_hypersim_skew.py --output skew-audit.json
+python scripts/audit_optimizer_steps.py /path/to/checkpoint --expected 100000
+```
+
 `coarse_epe_px` is an evaluation-only endpoint error for the native
 `coarse_matching_AB.warp_AB` output. Prediction and ground truth are compared
 directly in normalized target-image coordinates (no scale, pose, or similarity
